@@ -1,0 +1,5 @@
+1) Create secondhand_marketplace manually in MySQL Workbench.
+2) Execute database/schema.sql with that schema selected.
+3) Copy .env.example to backend/.env and edit DATABASE_URL and secrets.
+4) Follow README.md for backend and frontend setup.
+5) Use Postman/collection.json to test the API.

@@ -1,0 +1,1 @@
+{"name":"SecondHandMarketplace Local","values":[{"key":"baseUrl","value":"http://localhost:5000/api","enabled":true},{"key":"token","value":"","enabled":true}],"_postman_variable_scope":"environment"}
