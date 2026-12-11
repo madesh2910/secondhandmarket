@@ -37,6 +37,11 @@ python run.py
 ```
 API base URL: `http://localhost:5000/api`
 
+## Render backend deployment
+The root `render.yaml` configures Render to use `backend/` as the service root, install `requirements.txt` from that directory, and start the API with Gunicorn on Render's assigned port. Create or sync a Render Blueprint from the repository root, or set the same root directory and commands in an existing Web Service.
+
+Set `DATABASE_URL` to a reachable production MySQL instance, `CORS_ORIGINS` to the deployed frontend origin, and provide the Cloudinary and Razorpay environment variables in Render. The backend does not run database migrations on startup; back up the database before running `python migrate_features.py` from the backend directory if the schema needs the additive feature migration.
+
 ## 3. Frontend setup
 In another terminal:
 ```bash
