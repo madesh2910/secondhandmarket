@@ -1,32 +1,46 @@
 
 import React, { useEffect, useState, useRef } from "react";
-import { Link, Routes, Route, useNavigate, useParams } from "react-router-dom";
+import { Link, Routes, Route, useLocation, useNavigate, useParams } from "react-router-dom";
 import { io } from "socket.io-client";
 import api from "./api";
 
 const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || "http://localhost:5000";
 
 function productImage(product) {
-  const first = product?.images?.[0];
-  return (typeof first === "string" ? first : first?.image_url) || product?.image_url || "";
-}
-
-function productImages(product) {
-  const images = (product?.images || [])
-    .map((image) => typeof image === "string" ? image : image?.image_url)
-    .filter(Boolean);
-  return images.length ? images : product?.image_url ? [product.image_url] : [];
+  return product?.image_items?.[0]?.image_url
+    || product?.images?.[0]?.image_url
+    || product?.images?.[0]
+    || product?.image_url
+    || "";
 }
 
 function availabilityLabel(status) {
-  return ({
+  return {
     ACTIVE: "Available",
     RESERVED: "Reserved",
     SOLD: "Sold"
-  })[status] || status || "Available";
+  }[status] || status || "Unknown";
 }
 
-function Header({ user, logout, unreadCount }) {
+function recordRecentlyViewed(id) {
+  let stored = [];
+  try {
+    stored = JSON.parse(localStorage.getItem("recentlyViewed") || "[]");
+  } catch {
+    localStorage.removeItem("recentlyViewed");
+  }
+  const previous = Array.isArray(stored)
+    ? stored.map(Number).filter((value) => Number.isInteger(value) && value > 0).slice(0, 8)
+    : [];
+  const next = [Number(id), ...previous.filter((value) => value !== Number(id))].slice(0, 8);
+  try {
+    localStorage.setItem("recentlyViewed", JSON.stringify(next));
+  } catch (error) {
+    console.error("Could not save recently viewed product:", error);
+  }
+}
+
+function Header({ user, logout }) {
   return (
     <header>
       <Link className="brand" to="/">ReUse Market</Link>
@@ -37,10 +51,9 @@ function Header({ user, logout, unreadCount }) {
             <Link to="/sell">Sell</Link>
             <Link to="/orders">Orders</Link>
             <Link to="/messages">Messages</Link>
-            <Link to="/seller">Seller dashboard</Link>
-            <Link to="/notifications">Notifications{unreadCount ? ` (${unreadCount})` : ""}</Link>
+            <Link to="/profile">Seller Dashboard</Link>
             {user.role === "ADMIN" && <Link to="/admin">Admin</Link>}
-            <Link to="/profile">My Profile</Link>
+            <NotificationsBell user={user} />
             <span>{user.name}</span>
             <button className="small" onClick={logout}>Logout</button>
           </>
@@ -52,14 +65,117 @@ function Header({ user, logout, unreadCount }) {
   );
 }
 
+function NotificationsBell({ user }) {
+  const [notifications, setNotifications] = useState([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [open, setOpen] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!user) return undefined;
+
+    let active = true;
+    const loadNotifications = async () => {
+      try {
+        const response = await api.get("/notifications");
+        if (!active) return;
+        setNotifications(response.data.notifications || []);
+        setUnreadCount(response.data.unread_count || 0);
+        setError("");
+      } catch (loadError) {
+        if (active) {
+          setError(loadError.response?.data?.error || "Could not load notifications.");
+        }
+      }
+    };
+
+    loadNotifications();
+    const timer = setInterval(loadNotifications, 30000);
+    const token = localStorage.getItem("token");
+    const socket = io(SOCKET_URL, { auth: { token } });
+    socket.on("new_notification", (notification) => {
+      setNotifications((old) => [
+        notification,
+        ...old.filter((item) => item.id !== notification.id)
+      ].slice(0, 50));
+      if (!notification.is_read) setUnreadCount((count) => count + 1);
+    });
+
+    return () => {
+      active = false;
+      clearInterval(timer);
+      socket.disconnect();
+    };
+  }, [user?.id]);
+
+  const markRead = async (notification) => {
+    if (notification.is_read) return;
+    try {
+      await api.patch(`/notifications/${notification.id}`);
+      setNotifications((old) => old.map((item) =>
+        item.id === notification.id ? { ...item, is_read: true } : item
+      ));
+      setUnreadCount((count) => Math.max(0, count - 1));
+    } catch (markError) {
+      setError(markError.response?.data?.error || "Could not update notification.");
+    }
+  };
+
+  const markAllRead = async () => {
+    try {
+      await api.post("/notifications/read-all");
+      setNotifications((old) => old.map((item) => ({ ...item, is_read: true })));
+      setUnreadCount(0);
+      setError("");
+    } catch (markError) {
+      setError(markError.response?.data?.error || "Could not update notifications.");
+    }
+  };
+
+  return (
+    <div className="notification-menu">
+      <button
+        type="button"
+        className="notification-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        Notifications{unreadCount > 0 ? ` (${unreadCount})` : ""}
+      </button>
+      {open && (
+        <div className="notification-panel">
+          <div className="notification-heading">
+            <strong>Notifications</strong>
+            <button type="button" className="link" onClick={markAllRead}>Mark all read</button>
+          </div>
+          {error && <p className="error">{error}</p>}
+          {notifications.length ? notifications.map((notification) => (
+            <button
+              type="button"
+              className={`notification-item ${notification.is_read ? "read" : "unread"}`}
+              key={notification.id}
+              onClick={() => markRead(notification)}
+            >
+              <span>{notification.message}</span>
+              <small>{notification.created_at ? new Date(notification.created_at).toLocaleString("en-IN") : ""}</small>
+            </button>
+          )) : <p className="empty-notifications">No notifications yet.</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function App() {
   const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
   const [products, setProducts] = useState([]);
   const [recentProducts, setRecentProducts] = useState([]);
   const [recentlyViewed, setRecentlyViewed] = useState([]);
   const [categories, setCategories] = useState([]);
   const [notice, setNotice] = useState("");
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [loadingProducts, setLoadingProducts] = useState(false);
+  const [recentlyViewedError, setRecentlyViewedError] = useState("");
 
   const [filters, setFilters] = useState({
     q: "",
@@ -72,6 +188,7 @@ function App() {
   });
 
   const navigate = useNavigate();
+  const location = useLocation();
 
   const smoothScrollTo = (id) => {
     setTimeout(() => {
@@ -85,14 +202,18 @@ function App() {
   // Restore logged-in user
   useEffect(() => {
     const token = localStorage.getItem("token");
-    if (!token) return;
+    if (!token) {
+      setAuthReady(true);
+      return;
+    }
 
     api.get("/profile")
       .then((res) => setUser(res.data.user))
       .catch(() => {
         localStorage.removeItem("token");
         setUser(null);
-      });
+      })
+      .finally(() => setAuthReady(true));
   }, []);
 
   // Keep seller online while logged in
@@ -100,25 +221,14 @@ function App() {
     if (!user) return;
 
     const heartbeat = () => {
-      api.post("/presence/heartbeat").catch(() => {});
+      api.post("/presence/heartbeat").catch((error) => {
+        console.error("Could not update online status:", error);
+      });
     };
 
     heartbeat();
     const timer = setInterval(heartbeat, 30000);
 
-    return () => clearInterval(timer);
-  }, [user]);
-
-  useEffect(() => {
-    if (!user) {
-      setUnreadCount(0);
-      return;
-    }
-    const refresh = () => api.get("/notifications")
-      .then((res) => setUnreadCount(res.data.unread_count || 0))
-      .catch((error) => console.error("Could not load notifications:", error));
-    refresh();
-    const timer = setInterval(refresh, 45000);
     return () => clearInterval(timer);
   }, [user]);
 
@@ -135,6 +245,7 @@ function App() {
     if (e) e.preventDefault();
 
     try {
+      setLoadingProducts(true);
       setNotice("");
 
       const params = Object.fromEntries(
@@ -148,6 +259,8 @@ function App() {
       setNotice(
         error.response?.data?.error || "Could not load listings. Check Flask API."
       );
+    } finally {
+      setLoadingProducts(false);
     }
   };
 
@@ -160,25 +273,31 @@ function App() {
     }
   };
 
-  // Load recently viewed products from this browser
   const loadRecentlyViewed = async () => {
     try {
-      const saved = JSON.parse(localStorage.getItem("recentlyViewed") || "[]");
-      const ids = Array.isArray(saved)
-        ? saved.map(Number).filter((id) => Number.isInteger(id) && id > 0).slice(0, 8)
+      let stored = [];
+      try {
+        stored = JSON.parse(localStorage.getItem("recentlyViewed") || "[]");
+      } catch {
+        localStorage.removeItem("recentlyViewed");
+      }
+      const ids = Array.isArray(stored)
+        ? [...new Set(stored.map(Number).filter((id) => Number.isInteger(id) && id > 0))].slice(0, 8)
         : [];
       if (!ids.length) {
         setRecentlyViewed([]);
+        setRecentlyViewedError("");
         return;
       }
 
-      const res = await api.get("/products/recently-viewed", {
+      const response = await api.get("/products/recent", {
         params: { ids: ids.join(",") }
       });
-      setRecentlyViewed(res.data.products || []);
+      setRecentlyViewed(response.data.products || []);
+      setRecentlyViewedError("");
     } catch (error) {
       console.error("Could not load recently viewed products:", error);
-      setRecentlyViewed([]);
+      setRecentlyViewedError("Recently viewed products could not be loaded.");
     }
   };
 
@@ -186,21 +305,11 @@ function App() {
     load();
     loadRecentProducts();
     loadCategories();
-    loadRecentlyViewed();
   }, []);
 
   useEffect(() => {
-    const handleViewedProduct = (event) => {
-      const product = event.detail;
-      if (!product?.id) return;
-      setRecentlyViewed((old) => [
-        product,
-        ...old.filter((item) => Number(item.id) !== Number(product.id))
-      ].slice(0, 8));
-    };
-    window.addEventListener("product-viewed", handleViewedProduct);
-    return () => window.removeEventListener("product-viewed", handleViewedProduct);
-  }, []);
+    loadRecentlyViewed();
+  }, [location.pathname]);
 
   const updateFilter = (e) => {
     setFilters((old) => ({
@@ -282,23 +391,7 @@ function App() {
   };
 
   const openProduct = (id) => {
-    let oldIds = [];
-    try {
-      const saved = JSON.parse(localStorage.getItem("recentlyViewed") || "[]");
-      oldIds = Array.isArray(saved) ? saved : [];
-    } catch (error) {
-      console.warn("Could not read recently viewed products:", error);
-    }
-    const newIds = [Number(id), ...oldIds.filter((x) => Number(x) !== Number(id))].slice(0, 8);
-    localStorage.setItem("recentlyViewed", JSON.stringify(newIds));
-    const cached = [...products, ...recentProducts, ...recentlyViewed]
-      .find((product) => Number(product.id) === Number(id));
-    if (cached) {
-      setRecentlyViewed((old) => [
-        cached,
-        ...old.filter((product) => Number(product.id) !== Number(id))
-      ].slice(0, 8));
-    }
+    recordRecentlyViewed(id);
     navigate(`/product/${id}`);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
@@ -345,21 +438,20 @@ function App() {
             <strong>Seller Information</strong>
             <p>Seller: {p.seller?.name || p.seller_name || "Unknown seller"}</p>
             <p>Listing location: {p.city || "Not provided"}</p>
+            <p>Seller city: {p.seller?.city || "Not provided"}</p>
             <p>
               <span className={`online-dot ${p.seller?.is_online ? "online" : "offline"}`} />
               {p.seller?.is_online ? "Online" : "Offline"}
             </p>
           </div>
 
-          <button onClick={() => addWishlist(p.id)} disabled={p.status && p.status !== "ACTIVE"}>
-            ♡ Wishlist
-          </button>
+          <button onClick={() => addWishlist(p.id)}>♡ Wishlist</button>
           <button
             className="secondary"
+            disabled={p.status !== "ACTIVE"}
             onClick={() => requestBuy(p.id)}
-            disabled={p.status && p.status !== "ACTIVE"}
           >
-            {p.status && p.status !== "ACTIVE" ? availabilityLabel(p.status) : "Request to Buy"}
+            {p.status === "ACTIVE" ? "Request to Buy" : availabilityLabel(p.status)}
           </button>
         </div>
       </article>
@@ -368,7 +460,7 @@ function App() {
 
   return (
     <>
-      <Header user={user} logout={logout} unreadCount={unreadCount} />
+      <Header user={user} logout={logout} />
 
       <main>
         {notice && <p className="notice">{notice}</p>}
@@ -437,6 +529,7 @@ function App() {
 
                 <section className="recent-section scroll-section">
                   <h2>Recently Viewed Products</h2>
+                  {recentlyViewedError && <p className="error">{recentlyViewedError}</p>}
                   {recentlyViewed.length ? (
                     <div className="products">{recentlyViewed.map(renderProduct)}</div>
                   ) : (
@@ -448,6 +541,7 @@ function App() {
 
                 <section className="scroll-section" id="latest-listings">
                   <h2>Latest Listings ({products.length})</h2>
+                  {loadingProducts && <p role="status">Loading listings...</p>}
                   {products.length ? (
                     <div className="products">{products.map(renderProduct)}</div>
                   ) : (
@@ -480,13 +574,14 @@ function App() {
             }
           />
 
-          <Route path="/orders" element={<Orders />} />
+          <Route path="/orders" element={<Orders user={user} authReady={authReady} />} />
           <Route path="/profile" element={<Profile categories={categories} />} />
-          <Route path="/seller" element={<SellerDashboard />} />
-          <Route path="/notifications" element={<Notifications />} />
-          <Route path="/admin" element={<AdminDashboard user={user} />} />
           <Route path="/product/:id" element={<ProductDetails />} />
           <Route path="/messages" element={<Messages />} />
+          <Route
+            path="/admin"
+            element={user?.role === "ADMIN" ? <AdminDashboard /> : <p className="error">Admin access required.</p>}
+          />
         </Routes>
       </main>
 
@@ -694,6 +789,22 @@ function Auth({ onSubmit }) {
   );
 }
 
+function loadRazorpayCheckout() {
+  if (window.Razorpay) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let script = document.getElementById("razorpay-checkout");
+    if (!script) {
+      script = document.createElement("script");
+      script.id = "razorpay-checkout";
+      script.src = "https://checkout.razorpay.com/v1/checkout.js";
+      script.async = true;
+      document.body.appendChild(script);
+    }
+    script.addEventListener("load", resolve, { once: true });
+    script.addEventListener("error", () => reject(new Error("Could not load secure payment checkout.")), { once: true });
+  });
+}
+
 function Sell({ onDone, categories }) {
   const [f, setF] = useState({
     title: "",
@@ -706,6 +817,7 @@ function Sell({ onDone, categories }) {
 
   const [images, setImages] = useState([]);
   const [previews, setPreviews] = useState([]);
+  const previewUrls = useRef(new Set());
   const [attributesText, setAttributesText] = useState("{}");
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(false);
@@ -716,14 +828,18 @@ function Sell({ onDone, categories }) {
     }
   }, [categories]);
 
+  useEffect(() => () => {
+    previewUrls.current.forEach((url) => URL.revokeObjectURL(url));
+    previewUrls.current.clear();
+  }, []);
+
   const change = (e) => setF({ ...f, [e.target.name]: e.target.value });
 
   const handleImages = (e) => {
     const files = Array.from(e.target.files || []);
-    e.target.value = "";
     const allowed = ["image/jpeg", "image/png", "image/webp"];
 
-    if (files.length > 5) {
+    if (images.length + files.length > 5) {
       setErr("You can upload a maximum of 5 images.");
       e.target.value = "";
       return;
@@ -741,14 +857,20 @@ function Sell({ onDone, categories }) {
       return;
     }
 
-    previews.forEach((url) => URL.revokeObjectURL(url));
-    setImages(files);
-    setPreviews(files.map((file) => URL.createObjectURL(file)));
+    const newPreviews = files.map((file) => URL.createObjectURL(file));
+    newPreviews.forEach((url) => previewUrls.current.add(url));
+    setImages((old) => [...old, ...files]);
+    setPreviews((old) => [...old, ...newPreviews]);
     setErr("");
+    e.target.value = "";
   };
 
   const removeImage = (index) => {
-    URL.revokeObjectURL(previews[index]);
+    const preview = previews[index];
+    if (preview) {
+      URL.revokeObjectURL(preview);
+      previewUrls.current.delete(preview);
+    }
     setImages((old) => old.filter((_, itemIndex) => itemIndex !== index));
     setPreviews((old) => old.filter((_, itemIndex) => itemIndex !== index));
   };
@@ -830,10 +952,10 @@ function Sell({ onDone, categories }) {
               <button
                 type="button"
                 className="remove-image"
-                onClick={() => removeImage(index)}
                 aria-label={`Remove image ${index + 1}`}
+                onClick={() => removeImage(index)}
               >
-                Remove image
+                Remove
               </button>
             </div>
           ))}
@@ -857,97 +979,121 @@ function Sell({ onDone, categories }) {
   );
 }
 
-function Orders() {
+function Orders({ user, authReady }) {
   const [orders, setOrders] = useState([]);
   const [err, setErr] = useState("");
+  const [loading, setLoading] = useState(true);
   const [busyOrder, setBusyOrder] = useState(null);
-  const [reviewingOrder, setReviewingOrder] = useState(null);
-  const [reviewRating, setReviewRating] = useState("5");
-  const [reviewComment, setReviewComment] = useState("");
+  const [reviewForm, setReviewForm] = useState({});
+  const [notice, setNotice] = useState("");
 
   const loadOrders = async () => {
     try {
-      const res = await api.get("/orders");
-      setOrders(res.data.orders || []);
+      const response = await api.get("/orders");
+      setOrders(response.data.orders || []);
       setErr("");
-    } catch (e) {
-      setErr(e.response?.data?.error || "Please log in");
+    } catch (error) {
+      setErr(error.response?.data?.error || "Please log in to view orders.");
+    } finally {
+      setLoading(false);
     }
   };
 
-  useEffect(() => { loadOrders(); }, []);
+  useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      setErr("Please log in to view orders.");
+      setLoading(false);
+      return;
+    }
+    loadOrders();
+  }, [authReady, user?.id]);
 
-  const updateOrder = async (order, action, extra = {}) => {
-    setBusyOrder(order.id);
-    setErr("");
+  const updateOrder = async (order, nextStatus) => {
     try {
-      await api.patch(`/orders/${order.id}`, { action, ...extra });
+      setBusyOrder(order.id);
+      setErr("");
+      const payload = { order_status: nextStatus };
+      if (nextStatus === "SHIPPED") {
+        const tracking = window.prompt("Enter the shipment tracking number:");
+        if (!tracking?.trim()) return;
+        payload.tracking_number = tracking.trim();
+      }
+      await api.patch(`/orders/${order.id}/status`, payload);
       await loadOrders();
-    } catch (e) {
-      setErr(e.response?.data?.error || "Could not update order.");
+    } catch (error) {
+      setErr(error.response?.data?.error || "Could not update order status.");
+    } finally {
+      setBusyOrder(null);
+    }
+  };
+
+  const cancelOrder = async (order) => {
+    if (!window.confirm(`Cancel order #${order.id}?`)) return;
+    try {
+      setBusyOrder(order.id);
+      await api.post(`/orders/${order.id}/cancel`);
+      await loadOrders();
+    } catch (error) {
+      setErr(error.response?.data?.error || "Could not cancel this order.");
     } finally {
       setBusyOrder(null);
     }
   };
 
   const payForOrder = async (order) => {
-    setBusyOrder(order.id);
-    setErr("");
     try {
-      const script = document.createElement("script");
-      script.src = "https://checkout.razorpay.com/v1/checkout.js";
-      script.async = true;
-      await new Promise((resolve, reject) => {
-        script.onload = resolve;
-        script.onerror = reject;
-        document.body.appendChild(script);
-      });
-      const response = await api.post("/payments/create-order", { order_id: order.id });
+      setBusyOrder(order.id);
+      setErr("");
+      const payment = await api.post("/payments/create-order", { order_id: order.id });
+      await loadRazorpayCheckout();
       const checkout = new window.Razorpay({
-        key: response.data.key_id,
-        amount: response.data.razorpay_order.amount,
-        currency: response.data.razorpay_order.currency,
+        key: payment.data.key_id,
+        amount: payment.data.razorpay_order.amount,
+        currency: payment.data.razorpay_order.currency,
         name: "ReUse Market",
-        description: order.product?.title || `Order #${order.id}`,
-        order_id: response.data.razorpay_order.id,
-        handler: async (payment) => {
+        description: `Order #${order.id}`,
+        order_id: payment.data.razorpay_order.id,
+        handler: async (result) => {
           try {
             await api.post("/payments/verify", {
               order_id: order.id,
-              razorpay_order_id: payment.razorpay_order_id,
-              razorpay_payment_id: payment.razorpay_payment_id,
-              razorpay_signature: payment.razorpay_signature
+              razorpay_payment_id: result.razorpay_payment_id,
+              razorpay_signature: result.razorpay_signature
             });
+            setNotice("Payment verified successfully.");
             await loadOrders();
-          } catch (e) {
-            setErr(e.response?.data?.error || "Payment verification failed.");
+          } catch (verifyError) {
+            setErr(verifyError.response?.data?.error || "Payment could not be verified.");
           } finally {
             setBusyOrder(null);
           }
         },
-        modal: { ondismiss: () => setBusyOrder(null) }
+        modal: {
+          ondismiss: () => setBusyOrder(null)
+        },
+        theme: { color: "#246b45" }
       });
       checkout.open();
-    } catch (e) {
+    } catch (error) {
+      setErr(error.response?.data?.error || error.message || "Could not start payment.");
       setBusyOrder(null);
-      setErr(e.response?.data?.error || "Could not start payment.");
     }
   };
 
-  const submitReview = async (event, order) => {
-    event.preventDefault();
-    setBusyOrder(order.id);
-    setErr("");
+  const submitReview = async (e, order) => {
+    e.preventDefault();
+    const form = reviewForm[order.id] || { rating: "5", comment: "" };
     try {
+      setBusyOrder(order.id);
       await api.post(`/orders/${order.id}/reviews`, {
-        rating: Number(reviewRating),
-        comment: reviewComment
+        rating: Number(form.rating),
+        comment: form.comment
       });
-      setReviewingOrder(null);
-      setReviewComment("");
+      setNotice("Thank you for reviewing this purchase.");
       await loadOrders();
-    } catch (e) {
-      setErr(e.response?.data?.error || "Could not submit review.");
+    } catch (error) {
+      setErr(error.response?.data?.error || "Could not submit review.");
     } finally {
       setBusyOrder(null);
     }
@@ -962,7 +1108,9 @@ function Orders() {
         <article className="order-card" key={o.id}>
           <div className="order-card-header">
             <h3>Order #{o.id}</h3>
-            <span className={`order-status ${o.status.toLowerCase()}`}>{o.status}</span>
+            <span className={`order-status ${(o.order_status || o.status).toLowerCase()}`}>
+              {o.order_status || o.status}
+            </span>
           </div>
 
           {o.product && (
@@ -980,71 +1128,75 @@ function Orders() {
 
           <p>Buyer: {o.buyer_name}</p>
           <p>Seller: {o.seller_name}</p>
-          <p>Payment: {o.payment_status}</p>
+          <p>Payment: {o.payment_status || o.status}</p>
           {o.tracking_number && <p>Tracking: {o.tracking_number}</p>}
-          {busyOrder === o.id ? <p>Updating order...</p> : (
-            <div className="order-actions">
-              {o.order_type === "purchase" && o.payment_status === "PENDING" &&
-                o.status !== "CANCELLED" && (
-                  <>
-                    <button onClick={() => payForOrder(o)}>Pay securely</button>
-                    <button className="secondary" onClick={() => updateOrder(o, "cancel")}>
-                      Cancel order
-                    </button>
-                  </>
-                )}
-              {o.order_type === "sale" && o.status === "PLACED" && (
-                <button onClick={() => updateOrder(o, "confirm")}>Confirm order</button>
-              )}
-              {o.order_type === "sale" && o.status === "CONFIRMED" && (
-                <button onClick={() => {
-                  const trackingNumber = window.prompt("Enter the shipment tracking number:");
-                  if (trackingNumber?.trim()) {
-                    updateOrder(o, "ship", { tracking_number: trackingNumber.trim() });
-                  }
-                }}>Mark shipped</button>
-              )}
-              {o.order_type === "sale" && o.status === "SHIPPED" && (
-                <button onClick={() => updateOrder(o, "deliver")}>Mark delivered</button>
-              )}
-              {o.order_type === "purchase" && o.status === "DELIVERED" &&
-                o.payment_status === "PAID" && (
-                  <button className="secondary" onClick={() => setReviewingOrder(o.id)}>
-                    Write seller review
-                  </button>
-                )}
-            </div>
+
+          {o.order_type === "sale" && o.order_status === "PLACED" && (
+            <button disabled={busyOrder === o.id} onClick={() => updateOrder(o, "CONFIRMED")}>
+              Confirm Order
+            </button>
           )}
-          {reviewingOrder === o.id && (
-            <form className="review-form" onSubmit={(event) => submitReview(event, o)}>
-              <label>Rating</label>
-              <select value={reviewRating} onChange={(event) => setReviewRating(event.target.value)}>
-                {[5, 4, 3, 2, 1].map((rating) => (
-                  <option value={rating} key={rating}>{rating} stars</option>
-                ))}
-              </select>
-              <textarea
-                value={reviewComment}
-                onChange={(event) => setReviewComment(event.target.value)}
-                maxLength={1000}
-                placeholder="Share your experience"
-              />
-              <button type="submit">Submit review</button>
-              <button type="button" className="secondary" onClick={() => setReviewingOrder(null)}>
-                Cancel
-              </button>
-            </form>
+          {o.order_type === "sale" && o.order_status === "CONFIRMED" && (
+            <button disabled={busyOrder === o.id} onClick={() => updateOrder(o, "SHIPPED")}>
+              Mark Shipped
+            </button>
           )}
+          {o.order_type === "sale" && o.order_status === "SHIPPED" && (
+            <button disabled={busyOrder === o.id} onClick={() => updateOrder(o, "DELIVERED")}>
+              Mark Delivered
+            </button>
+          )}
+          {o.order_type === "purchase" && o.payment_status === "PENDING" && o.order_status !== "CANCELLED" && (
+            <button disabled={busyOrder === o.id} onClick={() => payForOrder(o)}>
+              {busyOrder === o.id ? "Opening payment..." : "Pay Securely"}
+            </button>
+          )}
+          {["PLACED", "CONFIRMED"].includes(o.order_status) && o.payment_status !== "PAID" && (
+            <button className="secondary" disabled={busyOrder === o.id} onClick={() => cancelOrder(o)}>
+              Cancel Order
+            </button>
+          )}
+          {o.order_type === "purchase" && o.order_status === "DELIVERED"
+            && o.payment_status === "PAID" && !o.has_reviewed && (
+              <form className="review-form" onSubmit={(e) => submitReview(e, o)}>
+                <label htmlFor={`rating-${o.id}`}>Rate the seller</label>
+                <select
+                  id={`rating-${o.id}`}
+                  value={reviewForm[o.id]?.rating || "5"}
+                  onChange={(e) => setReviewForm((old) => ({
+                    ...old,
+                    [o.id]: { ...old[o.id], rating: e.target.value }
+                  }))}
+                >
+                  {[5, 4, 3, 2, 1].map((rating) => (
+                    <option key={rating} value={rating}>{rating} star{rating === 1 ? "" : "s"}</option>
+                  ))}
+                </select>
+                <textarea
+                  maxLength={1000}
+                  value={reviewForm[o.id]?.comment || ""}
+                  onChange={(e) => setReviewForm((old) => ({
+                    ...old,
+                    [o.id]: { ...old[o.id], comment: e.target.value }
+                  }))}
+                  placeholder="Share your experience (optional)"
+                />
+                <button type="submit" disabled={busyOrder === o.id}>Submit Review</button>
+              </form>
+            )}
         </article>
       ))}
       {items.length === 0 && <p>No orders yet.</p>}
     </div>
   );
 
-  if (err) return <p className="error">{err}</p>;
+  if (loading) return <p role="status">Loading orders...</p>;
+  if (err && !orders.length) return <p className="error">{err}</p>;
 
   return (
     <section>
+      {notice && <p className="success">{notice}</p>}
+      {err && <p className="error">{err}</p>}
       <h2>My Purchases</h2>
       {renderOrders(purchases)}
       <h2>My Sales</h2>
@@ -1053,303 +1205,32 @@ function Orders() {
   );
 }
 
-function SellerDashboard() {
-  const [dashboard, setDashboard] = useState(null);
-  const [error, setError] = useState("");
-
-  const load = () => api.get("/seller/dashboard")
-    .then((response) => {
-      setDashboard(response.data);
-      setError("");
-    })
-    .catch((e) => setError(e.response?.data?.error || "Please log in to view your seller dashboard."));
-
-  useEffect(() => { load(); }, []);
-
-  const updateStatus = async (product, status) => {
-    try {
-      await api.patch(`/products/${product.id}/status`, { status });
-      await load();
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not update listing status.");
-    }
-  };
-
-  if (error && !dashboard) return <p className="error">{error}</p>;
-  if (!dashboard) return <p>Loading seller dashboard...</p>;
-
-  return (
-    <section className="panel wide">
-      <h2>Seller Dashboard</h2>
-      {error && <p className="error">{error}</p>}
-      <div className="profile-stats">
-        <div><strong>{dashboard.stats.total_listings}</strong><p>Total listings</p></div>
-        <div><strong>{dashboard.stats.active_listings}</strong><p>Active listings</p></div>
-        <div><strong>{dashboard.stats.reserved_listings}</strong><p>Reserved listings</p></div>
-        <div><strong>{dashboard.stats.sold_listings}</strong><p>Sold listings</p></div>
-        <div><strong>{dashboard.stats.total_views}</strong><p>Total product views</p></div>
-        <div><strong>{dashboard.stats.total_sales}</strong><p>Paid sales</p></div>
-        <div><strong>₹{Number(dashboard.stats.sales_revenue).toLocaleString("en-IN")}</strong><p>Sales revenue</p></div>
-      </div>
-      <h3>Active listings</h3>
-      <div className="profile-items">
-        {dashboard.products.map((product) => (
-          <article className="profile-item" key={product.id}>
-            {productImage(product) && <img src={productImage(product)} alt={product.title} />}
-            <div>
-              <h4>{product.title}</h4>
-              <p>{product.status} · {product.view_count} views</p>
-              {product.status === "ACTIVE" && (
-                <button className="secondary" onClick={() => updateStatus(product, "RESERVED")}>
-                  Mark reserved
-                </button>
-              )}
-              {product.status === "RESERVED" && (
-                <>
-                  <button className="secondary" onClick={() => updateStatus(product, "ACTIVE")}>
-                    Mark available
-                  </button>
-                  <button className="secondary" onClick={() => updateStatus(product, "SOLD")}>
-                    Mark sold
-                  </button>
-                </>
-              )}
-            </div>
-          </article>
-        ))}
-        {!dashboard.products.length && <p>You have no listings yet.</p>}
-      </div>
-      <h3>Sales history</h3>
-      <p>{dashboard.orders.length} orders · status and tracking are available in <Link to="/orders">Orders</Link>.</p>
-    </section>
-  );
-}
-
-function Notifications() {
-  const [notifications, setNotifications] = useState([]);
-  const [error, setError] = useState("");
-
-  const load = () => api.get("/notifications")
-    .then((response) => setNotifications(response.data.notifications || []))
-    .catch((e) => setError(e.response?.data?.error || "Please log in to view notifications."));
-
-  useEffect(() => { load(); }, []);
-
-  const markRead = async (notification) => {
-    try {
-      await api.patch(`/notifications/${notification.id}/read`);
-      setNotifications((old) => old.map((item) =>
-        item.id === notification.id ? { ...item, is_read: true } : item
-      ));
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not update notification.");
-    }
-  };
-
-  const markAllRead = async () => {
-    try {
-      await api.patch("/notifications/read-all");
-      setNotifications((old) => old.map((item) => ({ ...item, is_read: true })));
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not update notifications.");
-    }
-  };
-
-  return (
-    <section className="panel wide">
-      <h2>Notifications</h2>
-      {error && <p className="error">{error}</p>}
-      <button className="secondary" onClick={markAllRead}>Mark all as read</button>
-      <div className="notification-list">
-        {notifications.map((item) => (
-          <article className={`notification-card ${item.is_read ? "read" : ""}`} key={item.id}>
-            <p>{item.message}</p>
-            <small>{new Date(item.created_at).toLocaleString("en-IN")}</small>
-            {!item.is_read && <button className="small" onClick={() => markRead(item)}>Mark read</button>}
-            {item.product_id && <Link to={`/product/${item.product_id}`}>View listing</Link>}
-            {item.order_id && <Link to="/orders">View order</Link>}
-          </article>
-        ))}
-        {!notifications.length && !error && <p>No notifications yet.</p>}
-      </div>
-    </section>
-  );
-}
-
-function AdminDashboard({ user }) {
-  const [data, setData] = useState({ users: [], products: [], reports: [], categories: [] });
-  const [categoryName, setCategoryName] = useState("");
-  const [error, setError] = useState("");
-
-  const load = async () => {
-    try {
-      const responses = await Promise.all([
-        api.get("/admin/users"),
-        api.get("/admin/products"),
-        api.get("/admin/reports"),
-        api.get("/admin/categories")
-      ]);
-      setData({
-        users: responses[0].data.users || [],
-        products: responses[1].data.products || [],
-        reports: responses[2].data.reports || [],
-        categories: responses[3].data.categories || []
-      });
-      setError("");
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not load admin dashboard.");
-    }
-  };
-
-  useEffect(() => {
-    if (user?.role === "ADMIN") load();
-  }, [user]);
-
-  const updateUser = async (account, changes) => {
-    try {
-      await api.patch(`/admin/users/${account.id}`, changes);
-      await load();
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not update user.");
-    }
-  };
-
-  if (!user || user.role !== "ADMIN") {
-    return <p className="error">Administrator access is required.</p>;
-  }
-
-  const changeReport = async (report, status) => {
-    try {
-      await api.patch(`/admin/reports/${report.id}`, { status });
-      await load();
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not update report.");
-    }
-  };
-
-  const removeProduct = async (product) => {
-    if (!window.confirm(`Remove "${product.title}" from the marketplace?`)) return;
-    try {
-      await api.delete(`/admin/products/${product.id}`);
-      await load();
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not remove product.");
-    }
-  };
-
-  const createCategory = async (event) => {
-    event.preventDefault();
-    try {
-      await api.post("/categories", { name: categoryName });
-      setCategoryName("");
-      await load();
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not add category.");
-    }
-  };
-
-  const toggleCategory = async (category) => {
-    try {
-      await api.put(`/categories/${category.id}`, { is_active: !category.is_active });
-      await load();
-    } catch (e) {
-      setError(e.response?.data?.error || "Could not update category.");
-    }
-  };
-
-  return (
-    <section className="panel wide admin-dashboard">
-      <h2>Admin Dashboard</h2>
-      {error && <p className="error">{error}</p>}
-      <div className="admin-section">
-        <h3>User management ({data.users.length})</h3>
-        {data.users.map((account) => (
-          <article className="admin-row" key={account.id}>
-            <span>{account.name} · {account.email} · {account.role} · {account.is_active ? "Active" : "Disabled"}</span>
-            {account.id !== user.id && (
-              <>
-                <button className="small secondary" onClick={() => updateUser(
-                  account, { role: account.role === "ADMIN" ? "USER" : "ADMIN" }
-                )}>
-                  {account.role === "ADMIN" ? "Remove admin" : "Make admin"}
-                </button>
-                <button className="small secondary" onClick={() => updateUser(
-                  account, { is_active: !account.is_active }
-                )}>
-                  {account.is_active ? "Disable" : "Enable"}
-                </button>
-              </>
-            )}
-          </article>
-        ))}
-      </div>
-      <div className="admin-section">
-        <h3>Product management ({data.products.length})</h3>
-        {data.products.map((product) => (
-          <article className="admin-row" key={product.id}>
-            <span>{product.title} · {product.status}{product.is_hidden ? " · Hidden" : ""}</span>
-            {!product.is_hidden && (
-              <button className="small secondary" onClick={() => removeProduct(product)}>
-                Remove listing
-              </button>
-            )}
-          </article>
-        ))}
-      </div>
-      <div className="admin-section">
-        <h3>Category management</h3>
-        <form className="toolbar" onSubmit={createCategory}>
-          <input value={categoryName} onChange={(event) => setCategoryName(event.target.value)} placeholder="New category name" required />
-          <button type="submit">Add category</button>
-        </form>
-        {data.categories.map((category) => (
-          <article className="admin-row" key={category.id}>
-            <span>{category.name} · {category.is_active ? "Active" : "Inactive"}</span>
-            <button className="small secondary" onClick={() => toggleCategory(category)}>
-              {category.is_active ? "Deactivate" : "Activate"}
-            </button>
-          </article>
-        ))}
-      </div>
-      <div className="admin-section">
-        <h3>Reported products ({data.reports.length})</h3>
-        {data.reports.map((report) => (
-          <article className="admin-row report-row" key={report.id}>
-            <span>
-              <strong>{report.product_title}</strong> · {report.reason} · {report.status}
-              <br />{report.details || "No additional details"}
-            </span>
-            <select value={report.status} onChange={(event) => changeReport(report, event.target.value)}>
-              {["OPEN", "REVIEWED", "RESOLVED", "DISMISSED"].map((status) => (
-                <option key={status} value={status}>{status}</option>
-              ))}
-            </select>
-          </article>
-        ))}
-        {!data.reports.length && <p>No product reports.</p>}
-      </div>
-    </section>
-  );
-}
-
-function Profile({ categories }) {
+function Profile({ categories = [] }) {
   const [profile, setProfile] = useState(null);
   const [showEdit, setShowEdit] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
-  const [editImages, setEditImages] = useState([]);
-  const [editPreviews, setEditPreviews] = useState([]);
-  const [removedImages, setRemovedImages] = useState([]);
-  const [editAttributesText, setEditAttributesText] = useState("{}");
-  const [statusUpdating, setStatusUpdating] = useState(null);
+  const [editingImages, setEditingImages] = useState([]);
+  const [removedImageIds, setRemovedImageIds] = useState([]);
+  const [legacyImage, setLegacyImage] = useState("");
+  const [removeLegacyImage, setRemoveLegacyImage] = useState(false);
+  const [newProductImages, setNewProductImages] = useState([]);
+  const [newProductPreviews, setNewProductPreviews] = useState([]);
+  const [attributesText, setAttributesText] = useState("{}");
+  const editPreviewUrls = useRef(new Set());
 
   const [form, setForm] = useState({ name: "", phone: "", city: "" });
   const [editForm, setEditForm] = useState({
-    title: "", description: "", category: "", price: "", city: "", item_condition: "GOOD"
+    title: "", description: "", category: "", price: "", city: "", item_condition: "GOOD", status: "ACTIVE"
   });
 
   const [message, setMessage] = useState("");
   const [err, setErr] = useState("");
   const editFormRef = useRef(null);
+
+  useEffect(() => () => {
+    editPreviewUrls.current.forEach((url) => URL.revokeObjectURL(url));
+    editPreviewUrls.current.clear();
+  }, []);
 
   useEffect(() => {
     api.get("/profile")
@@ -1366,6 +1247,13 @@ function Profile({ categories }) {
   }, []);
 
   const handleChange = (e) => setForm({ ...form, [e.target.name]: e.target.value });
+
+  const clearEditPreviews = () => {
+    editPreviewUrls.current.forEach((url) => URL.revokeObjectURL(url));
+    editPreviewUrls.current.clear();
+    setNewProductImages([]);
+    setNewProductPreviews([]);
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -1388,20 +1276,27 @@ function Profile({ categories }) {
   };
 
   const startEditing = (product) => {
+    clearEditPreviews();
     setEditingProduct(product.id);
-    editPreviews.forEach((url) => URL.revokeObjectURL(url));
-    setEditImages([]);
-    setEditPreviews([]);
-    setRemovedImages([]);
     setEditForm({
       title: product.title || "",
       description: product.description || "",
       category: product.category || "",
       price: product.price || "",
       city: product.city || "",
-      item_condition: product.item_condition || "GOOD"
+      item_condition: product.item_condition || "GOOD",
+      status: product.status || "ACTIVE"
     });
-    setEditAttributesText(JSON.stringify(product.attributes || {}, null, 2));
+    const imageItems = product.image_items || [];
+    setEditingImages(imageItems);
+    setRemovedImageIds([]);
+    setLegacyImage(
+      product.image_url && !imageItems.some((image) => image.image_url === product.image_url)
+        ? product.image_url
+        : ""
+    );
+    setRemoveLegacyImage(false);
+    setAttributesText(JSON.stringify(product.attributes || {}, null, 2));
     setMessage("");
     setErr("");
 
@@ -1416,27 +1311,24 @@ function Profile({ categories }) {
     setErr("");
 
     try {
-      const formData = new FormData();
-      Object.entries(editForm).forEach(([key, value]) => formData.append(key, value));
       let attributes;
       try {
-        attributes = JSON.parse(editAttributesText || "{}");
+        attributes = JSON.parse(attributesText || "{}");
         if (!attributes || Array.isArray(attributes) || typeof attributes !== "object") {
-          throw new Error("Attributes must be an object");
+          throw new Error("Attributes must be an object.");
         }
       } catch {
-        setErr("Product attributes must be valid JSON.");
+        setErr("Enter valid product attributes as a JSON object.");
         return;
       }
-      formData.append("attributes", JSON.stringify(attributes));
-      formData.append("remove_image_ids", JSON.stringify(
-        removedImages.filter((image) => image.id).map((image) => image.id)
-      ));
-      formData.append("remove_image_urls", JSON.stringify(
-        removedImages.filter((image) => !image.id).map((image) => image.url)
-      ));
-      editImages.forEach((file) => formData.append("images", file));
-      const res = await api.put(`/products/${editingProduct}`, formData);
+
+      const payload = new FormData();
+      Object.entries(editForm).forEach(([key, value]) => payload.append(key, value));
+      payload.append("attributes", JSON.stringify(attributes));
+      payload.append("remove_image_ids", JSON.stringify(removedImageIds));
+      payload.append("remove_legacy_image", String(removeLegacyImage));
+      newProductImages.forEach((image) => payload.append("images", image));
+      const res = await api.put(`/products/${editingProduct}`, payload);
 
       setProfile((old) => ({
         ...old,
@@ -1446,55 +1338,52 @@ function Profile({ categories }) {
       }));
 
       setEditingProduct(null);
-      editPreviews.forEach((url) => URL.revokeObjectURL(url));
-      setEditImages([]);
-      setEditPreviews([]);
+      clearEditPreviews();
       setMessage("Product updated successfully!");
     } catch (e) {
       setErr(e.response?.data?.error || "Could not update product.");
     }
   };
 
-  const handleEditImages = (event, product) => {
-    const files = Array.from(event.target.files || []);
-    event.target.value = "";
-    const retainedCount = productImages(product).length -
-      removedImages.length + files.length;
-    if (retainedCount > 5) {
+  const handleEditImages = (e) => {
+    const files = Array.from(e.target.files || []);
+    const allowed = ["image/jpeg", "image/png", "image/webp"];
+    const existingCount = editingImages.length - removedImageIds.length
+      + (legacyImage && !removeLegacyImage ? 1 : 0)
+      + newProductImages.length;
+
+    if (existingCount + files.length > 5) {
       setErr("A listing can have a maximum of 5 images.");
+      e.target.value = "";
       return;
     }
-    if (files.some((file) => !["image/jpeg", "image/png", "image/webp"].includes(file.type))) {
+    if (files.some((file) => !allowed.includes(file.type))) {
       setErr("Please select JPG, PNG or WEBP images only.");
+      e.target.value = "";
       return;
     }
     if (files.some((file) => file.size > 5 * 1024 * 1024)) {
       setErr("Each image must be 5 MB or smaller.");
+      e.target.value = "";
       return;
     }
-    editPreviews.forEach((url) => URL.revokeObjectURL(url));
-    setEditImages(files);
-    setEditPreviews(files.map((file) => URL.createObjectURL(file)));
+
+    const previews = files.map((file) => URL.createObjectURL(file));
+    previews.forEach((url) => editPreviewUrls.current.add(url));
+    setNewProductImages((old) => [...old, ...files]);
+    setNewProductPreviews((old) => [...old, ...previews]);
     setErr("");
+    e.target.value = "";
   };
 
-  const updateListingStatus = async (product, status) => {
-    setStatusUpdating(product.id);
-    setErr("");
-    try {
-      const response = await api.patch(`/products/${product.id}/status`, { status });
-      setProfile((old) => ({
-        ...old,
-        selling_products: old.selling_products.map((item) =>
-          item.id === product.id ? response.data.product : item
-        )
-      }));
-      setMessage(`Listing marked ${status.toLowerCase()}.`);
-    } catch (statusError) {
-      setErr(statusError.response?.data?.error || "Could not update listing status.");
-    } finally {
-      setStatusUpdating(null);
+  const removeNewProductImage = (index) => {
+    const preview = newProductPreviews[index];
+    if (preview) {
+      URL.revokeObjectURL(preview);
+      editPreviewUrls.current.delete(preview);
     }
+    setNewProductImages((old) => old.filter((_, itemIndex) => itemIndex !== index));
+    setNewProductPreviews((old) => old.filter((_, itemIndex) => itemIndex !== index));
   };
 
   const handleDelete = async (product) => {
@@ -1507,7 +1396,9 @@ function Profile({ categories }) {
       await api.delete(`/products/${product.id}`);
       setProfile((old) => ({
         ...old,
-        selling_products: old.selling_products.filter((p) => p.id !== product.id),
+        selling_products: old.selling_products.map((p) =>
+          p.id === product.id ? { ...p, is_hidden: true } : p
+        ),
         stats: {
           ...old.stats,
           total_listings: Math.max(0, old.stats.total_listings - 1),
@@ -1549,7 +1440,7 @@ function Profile({ categories }) {
 
   return (
     <section className="panel wide">
-      <h2>My Profile</h2>
+      <h2>Seller Dashboard & Profile</h2>
 
       <div className="profile-info">
         <h3>{profile.user.name}</h3>
@@ -1582,10 +1473,10 @@ function Profile({ categories }) {
         <div><strong>{stats.total_listings || 0}</strong><p>Total Listings</p></div>
         <div><strong>{stats.active_listings || 0}</strong><p>Active Listings</p></div>
         <div><strong>{stats.sold_listings || 0}</strong><p>Sold Listings</p></div>
-        <div><strong>{stats.total_product_views || 0}</strong><p>Total Product Views</p></div>
+        <div><strong>{stats.total_views || 0}</strong><p>Total Product Views</p></div>
+        <div><strong>₹{Number(stats.total_sales || 0).toLocaleString("en-IN")}</strong><p>Total Sales</p></div>
+        <div><strong>{stats.seller_rating ? `${stats.seller_rating} / 5` : "—"}</strong><p>Seller Rating</p></div>
         <div><strong>{stats.products_bought || 0}</strong><p>Products Bought</p></div>
-        <div><strong>{stats.completed_sales || 0}</strong><p>Paid Sales</p></div>
-        <div><strong>₹{Number(stats.sales_revenue || 0).toLocaleString("en-IN")}</strong><p>Sales Revenue</p></div>
         <div><strong>{stats.pending_purchases || 0}</strong><p>Pending Purchases</p></div>
         <div><strong>{stats.pending_sales || 0}</strong><p>Pending Sales</p></div>
         <div><strong>{stats.wishlist_count || 0}</strong><p>Wishlist</p></div>
@@ -1605,8 +1496,11 @@ function Profile({ categories }) {
 
           <label>Category</label>
           <select value={editForm.category} onChange={(e) => setEditForm({ ...editForm, category: e.target.value })} required>
+            {!categories.some((category) => category.name === editForm.category) && (
+              <option value={editForm.category}>{editForm.category}</option>
+            )}
             {categories.map((category) => (
-              <option key={category.id || category.name} value={category.name}>{category.name}</option>
+              <option key={category.id} value={category.name}>{category.name}</option>
             ))}
           </select>
 
@@ -1623,61 +1517,75 @@ function Profile({ categories }) {
             <option value="FAIR">Fair</option>
           </select>
 
+          <label>Availability</label>
+          <select value={editForm.status} onChange={(e) => setEditForm({ ...editForm, status: e.target.value })}>
+            <option value="ACTIVE">Available</option>
+            <option value="RESERVED">Reserved</option>
+            <option value="SOLD">Sold</option>
+          </select>
+
           <label>Product attributes (JSON)</label>
           <textarea
-            value={editAttributesText}
-            onChange={(e) => setEditAttributesText(e.target.value)}
+            value={attributesText}
+            onChange={(e) => setAttributesText(e.target.value)}
             rows="4"
           />
 
-          <label>Current product images</label>
-          <div className="image-preview-list">
-            {productImages(profile.selling_products.find((item) => item.id === editingProduct)).map((url, index) => {
-              const image = profile.selling_products
-                .find((item) => item.id === editingProduct)?.images?.[index];
-              const imageId = typeof image === "object" ? image.id : null;
-              const isRemoved = removedImages.some((item) =>
-                imageId ? item.id === imageId : item.url === url
-              );
-              return (
-                <div className={`image-preview ${isRemoved ? "removed" : ""}`} key={`${url}-${index}`}>
-                  <img src={url} alt={`Listing image ${index + 1}`} />
-                  <button
-                    type="button"
-                    className="remove-image"
-                    onClick={() => setRemovedImages((old) => isRemoved
-                      ? old.filter((item) => imageId ? item.id !== imageId : item.url !== url)
-                      : [...old, imageId ? { id: imageId } : { url }])}
-                  >
-                    {isRemoved ? "Keep image" : "Remove image"}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-          <label htmlFor="edit-product-images">Add or replace images (maximum 5 total)</label>
-          <input
-            id="edit-product-images"
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            multiple
-            onChange={(event) => handleEditImages(
-              event,
-              profile.selling_products.find((item) => item.id === editingProduct)
+          <label>Edit product images (maximum 5)</label>
+          <div className="edit-image-grid">
+            {editingImages.filter((image) => !removedImageIds.includes(image.id)).map((image) => (
+              <div className="image-preview" key={image.id}>
+                <img src={image.image_url} alt="Current product" />
+                <button
+                  type="button"
+                  className="remove-image"
+                  onClick={() => setRemovedImageIds((old) => [...old, image.id])}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+            {legacyImage && !removeLegacyImage && (
+              <div className="image-preview" key="legacy-image">
+                <img src={legacyImage} alt="Current product" />
+                <button
+                  type="button"
+                  className="remove-image"
+                  onClick={() => setRemoveLegacyImage(true)}
+                >
+                  Remove
+                </button>
+              </div>
             )}
-          />
-          <div className="image-preview-list">
-            {editPreviews.map((url, index) => (
+            {newProductPreviews.map((url, index) => (
               <div className="image-preview" key={url}>
-                <img src={url} alt={`New listing image ${index + 1}`} />
+                <img src={url} alt={`New product image ${index + 1}`} />
+                <button
+                  type="button"
+                  className="remove-image"
+                  onClick={() => removeNewProductImage(index)}
+                >
+                  Remove
+                </button>
               </div>
             ))}
           </div>
+          {removeLegacyImage && (
+            <button type="button" className="secondary" onClick={() => setRemoveLegacyImage(false)}>
+              Keep existing cover image
+            </button>
+          )}
+          <input
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            multiple
+            onChange={handleEditImages}
+          />
 
           <button type="submit">Save Product</button>
           <button type="button" className="secondary" onClick={() => {
-            editPreviews.forEach((url) => URL.revokeObjectURL(url));
             setEditingProduct(null);
+            clearEditPreviews();
           }}>Cancel</button>
         </form>
       )}
@@ -1690,33 +1598,26 @@ function Profile({ categories }) {
               <h4>{product.title}</h4>
               <p>₹{Number(product.price).toLocaleString("en-IN")}</p>
               <p>Category: {product.category}</p>
-              <p>Status: {product.status}</p>
+              <p>Status: {availabilityLabel(product.status)}</p>
               <p>Views: {product.view_count || 0}</p>
 
-              {product.status === "ACTIVE" && (
+              {product.status === "ACTIVE" && !product.is_hidden && (
                 <>
                   <button className="secondary" onClick={() => startEditing(product)}>Edit Listing</button>
-                  <button className="secondary" onClick={() => handleDelete(product)}>Delete Listing</button>
+                  <button className="secondary" onClick={() => handleDelete(product)}>Remove Listing</button>
                 </>
               )}
-              {product.status === "ACTIVE" && (
-                <button
-                  className="secondary"
-                  disabled={statusUpdating === product.id}
-                  onClick={() => updateListingStatus(product, "RESERVED")}
-                >
-                  {statusUpdating === product.id ? "Updating..." : "Mark Reserved"}
-                </button>
-              )}
-              {product.status === "RESERVED" && (
-                <>
-                  <button className="secondary" onClick={() => updateListingStatus(product, "ACTIVE")}>
-                    Mark Available
-                  </button>
-                  <button className="secondary" onClick={() => updateListingStatus(product, "SOLD")}>
-                    Mark Sold
-                  </button>
-                </>
+              {product.is_hidden && (
+                <button className="secondary" onClick={async () => {
+                  try {
+                    await api.post(`/products/${product.id}/restore`);
+                    const refreshed = await api.get("/profile");
+                    setProfile(refreshed.data);
+                    setMessage("Listing restored.");
+                  } catch (restoreError) {
+                    setErr(restoreError.response?.data?.error || "Could not restore listing.");
+                  }
+                }}>Restore Listing</button>
               )}
             </div>
           </article>
@@ -1748,6 +1649,252 @@ function Profile({ categories }) {
   );
 }
 
+function AdminDashboard() {
+  const [tab, setTab] = useState("overview");
+  const [dashboard, setDashboard] = useState(null);
+  const [users, setUsers] = useState([]);
+  const [products, setProducts] = useState([]);
+  const [reports, setReports] = useState([]);
+  const [categories, setCategories] = useState([]);
+  const [orders, setOrders] = useState([]);
+  const [newCategory, setNewCategory] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const loadAdminData = async () => {
+    try {
+      setLoading(true);
+      const responses = await Promise.all([
+        api.get("/admin/dashboard"),
+        api.get("/admin/users"),
+        api.get("/admin/products"),
+        api.get("/admin/reports"),
+        api.get("/admin/categories"),
+        api.get("/admin/orders")
+      ]);
+      setDashboard(responses[0].data);
+      setUsers(responses[1].data.users || []);
+      setProducts(responses[2].data.products || []);
+      setReports(responses[3].data.reports || []);
+      setCategories(responses[4].data.categories || []);
+      setOrders(responses[5].data.orders || []);
+      setError("");
+    } catch (loadError) {
+      setError(loadError.response?.data?.error || "Could not load admin data.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadAdminData();
+  }, []);
+
+  const updateUser = async (e, user) => {
+    e.preventDefault();
+    try {
+      const form = new FormData(e.currentTarget);
+      await api.patch(`/admin/users/${user.id}`, {
+        role: form.get("role"),
+        is_active: form.get("is_active") === "on"
+      });
+      setNotice("User updated.");
+      await loadAdminData();
+    } catch (updateError) {
+      setError(updateError.response?.data?.error || "Could not update user.");
+    }
+  };
+
+  const updateProduct = async (e, product) => {
+    e.preventDefault();
+    try {
+      const form = new FormData(e.currentTarget);
+      await api.patch(`/admin/products/${product.id}`, {
+        status: form.get("status"),
+        is_hidden: form.get("is_hidden") === "on"
+      });
+      setNotice("Product updated.");
+      await loadAdminData();
+    } catch (updateError) {
+      setError(updateError.response?.data?.error || "Could not update product.");
+    }
+  };
+
+  const updateReport = async (e, report) => {
+    e.preventDefault();
+    try {
+      const form = new FormData(e.currentTarget);
+      await api.patch(`/admin/reports/${report.id}`, { status: form.get("status") });
+      setNotice("Report status updated.");
+      await loadAdminData();
+    } catch (updateError) {
+      setError(updateError.response?.data?.error || "Could not update report.");
+    }
+  };
+
+  const createCategory = async (e) => {
+    e.preventDefault();
+    try {
+      await api.post("/categories", { name: newCategory.trim() });
+      setNewCategory("");
+      setNotice("Category created.");
+      await loadAdminData();
+    } catch (createError) {
+      setError(createError.response?.data?.error || "Could not create category.");
+    }
+  };
+
+  const toggleCategory = async (category) => {
+    try {
+      await api.put(`/categories/${category.id}`, { is_active: !category.is_active });
+      await loadAdminData();
+      setNotice("Category updated.");
+    } catch (updateError) {
+      setError(updateError.response?.data?.error || "Could not update category.");
+    }
+  };
+
+  if (loading && !dashboard) return <p role="status">Loading admin dashboard...</p>;
+
+  return (
+    <section className="panel wide admin-dashboard">
+      <h2>Admin Dashboard</h2>
+      {error && <p className="error">{error}</p>}
+      {notice && <p className="success">{notice}</p>}
+
+      <div className="admin-tabs" role="tablist">
+        {["overview", "users", "products", "categories", "reports", "orders"].map((item) => (
+          <button
+            type="button"
+            key={item}
+            className={tab === item ? "active" : "secondary"}
+            onClick={() => setTab(item)}
+          >
+            {item[0].toUpperCase() + item.slice(1)}
+          </button>
+        ))}
+      </div>
+
+      {loading && <p role="status">Refreshing admin data...</p>}
+
+      {tab === "overview" && dashboard && (
+        <div className="profile-stats admin-stats">
+          <div><strong>{dashboard.users}</strong><p>Users</p></div>
+          <div><strong>{dashboard.active_users}</strong><p>Active users</p></div>
+          <div><strong>{dashboard.products}</strong><p>Listings</p></div>
+          <div><strong>{dashboard.active_products}</strong><p>Active listings</p></div>
+          <div><strong>{dashboard.orders}</strong><p>Orders</p></div>
+          <div><strong>{dashboard.paid_orders}</strong><p>Verified payments</p></div>
+          <div><strong>{dashboard.open_reports}</strong><p>Open reports</p></div>
+        </div>
+      )}
+
+      {tab === "users" && (
+        <div className="admin-record-list">
+          {users.map((user) => (
+            <form className="admin-record" key={user.id} onSubmit={(e) => updateUser(e, user)}>
+              <div><strong>{user.name}</strong><p>{user.email} · {user.city || "No city"}</p></div>
+              <select name="role" defaultValue={user.role} aria-label={`Role for ${user.name}`}>
+                <option value="USER">User</option>
+                <option value="ADMIN">Admin</option>
+              </select>
+              <label className="checkbox-label">
+                <input type="checkbox" name="is_active" defaultChecked={user.is_active} />
+                Active
+              </label>
+              <button type="submit">Save</button>
+            </form>
+          ))}
+        </div>
+      )}
+
+      {tab === "products" && (
+        <div className="admin-record-list">
+          {products.map((product) => (
+            <form className="admin-record" key={product.id} onSubmit={(e) => updateProduct(e, product)}>
+              <div><strong>{product.title}</strong><p>{product.city} · {product.category}</p></div>
+              <select name="status" defaultValue={product.status} aria-label={`Status for ${product.title}`}>
+                <option value="ACTIVE">Available</option>
+                <option value="RESERVED">Reserved</option>
+                <option value="SOLD">Sold</option>
+              </select>
+              <label className="checkbox-label">
+                <input type="checkbox" name="is_hidden" defaultChecked={product.is_hidden} />
+                Hidden
+              </label>
+              <button type="submit">Save</button>
+            </form>
+          ))}
+        </div>
+      )}
+
+      {tab === "categories" && (
+        <>
+          <form className="category-create-form" onSubmit={createCategory}>
+            <input
+              value={newCategory}
+              onChange={(e) => setNewCategory(e.target.value)}
+              placeholder="New category name"
+              maxLength={100}
+              required
+            />
+            <button type="submit">Add Category</button>
+          </form>
+          <div className="admin-record-list">
+            {categories.map((category) => (
+              <div className="admin-record" key={category.id}>
+                <strong>{category.name}</strong>
+                <span>{category.is_active ? "Active" : "Inactive"}</span>
+                <button type="button" className="secondary" onClick={() => toggleCategory(category)}>
+                  {category.is_active ? "Deactivate" : "Activate"}
+                </button>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {tab === "reports" && (
+        <div className="admin-record-list">
+          {reports.map((report) => (
+            <form className="admin-record report-record" key={report.id} onSubmit={(e) => updateReport(e, report)}>
+              <div>
+                <strong>{report.product_title}</strong>
+                <p>{report.reason} · {report.reporter_name}</p>
+                <p>{report.details}</p>
+              </div>
+              <select name="status" defaultValue={report.status} aria-label={`Report ${report.id} status`}>
+                {["OPEN", "REVIEWED", "RESOLVED", "DISMISSED"].map((status) => (
+                  <option key={status} value={status}>{status}</option>
+                ))}
+              </select>
+              <button type="submit">Save</button>
+            </form>
+          ))}
+          {!reports.length && <p>No reports submitted.</p>}
+        </div>
+      )}
+
+      {tab === "orders" && (
+        <div className="admin-record-list">
+          {orders.map((order) => (
+            <article className="admin-record" key={order.id}>
+              <div>
+                <strong>Order #{order.id} · Product #{order.product_id}</strong>
+                <p>Order status: {order.order_status} · Payment: {order.payment_status}</p>
+                <p>{order.tracking_number ? `Tracking: ${order.tracking_number}` : "No tracking number"}</p>
+              </div>
+              <span>₹{Number(order.amount).toLocaleString("en-IN")}</span>
+            </article>
+          ))}
+          {!orders.length && <p>No orders yet.</p>}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function ProductDetails() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -1760,30 +1907,25 @@ function ProductDetails() {
   const [showContact, setShowContact] = useState(false);
   const [activeImage, setActiveImage] = useState("");
   const [showReport, setShowReport] = useState(false);
-  const [reportReason, setReportReason] = useState("SCAM");
+  const [reportReason, setReportReason] = useState("MISLEADING");
   const [reportDetails, setReportDetails] = useState("");
   const [reportStatus, setReportStatus] = useState("");
 
   useEffect(() => {
     setProduct(null);
     setError("");
+    recordRecentlyViewed(id);
 
     api.get(`/products/${id}`)
       .then((res) => {
         const data = res.data.product || res.data;
         setProduct(data);
-        setActiveImage(productImages(data)[0] || "");
-        try {
-          const stored = JSON.parse(localStorage.getItem("recentlyViewed") || "[]");
-          const oldIds = Array.isArray(stored) ? stored : [];
-          localStorage.setItem("recentlyViewed", JSON.stringify([
-            Number(data.id),
-            ...oldIds.filter((item) => Number(item) !== Number(data.id))
-          ].slice(0, 8)));
-        } catch (storageError) {
-          console.warn("Could not save recently viewed product:", storageError);
-        }
-        window.dispatchEvent(new CustomEvent("product-viewed", { detail: data }));
+        const firstImage = data.image_items?.[0]?.image_url
+          || data.images?.[0]?.image_url
+          || data.images?.[0]
+          || data.image_url
+          || "";
+        setActiveImage(firstImage);
       })
       .catch((err) => setError(err.response?.data?.error || "Could not load product details."));
   }, [id]);
@@ -1819,10 +1961,34 @@ function ProductDetails() {
     }
   };
 
+  const submitReport = async (e) => {
+    e.preventDefault();
+    if (!localStorage.getItem("token")) {
+      navigate("/login");
+      return;
+    }
+
+    try {
+      await api.post(`/products/${id}/reports`, {
+        reason: reportReason,
+        details: reportDetails.trim()
+      });
+      setReportStatus("Report submitted for review.");
+      setShowReport(false);
+      setReportDetails("");
+    } catch (reportError) {
+      setReportStatus(reportError.response?.data?.error || "Could not submit report.");
+    }
+  };
+
   if (error) return <p className="error">{error}</p>;
   if (!product) return <p>Loading product details...</p>;
 
-  const images = productImages(product);
+  const images = product.image_items?.length
+    ? product.image_items.map((image) => image.image_url)
+    : product.images?.length
+      ? product.images.map((image) => typeof image === "string" ? image : image.image_url)
+    : product.image_url ? [product.image_url] : [];
 
   const seller = product.seller || {};
 
@@ -1856,9 +2022,8 @@ function ProductDetails() {
           <h3>₹{Number(product.price).toLocaleString("en-IN")}</h3>
           <p>{product.description}</p>
           <p>Condition: {product.item_condition?.replace("_", " ")}</p>
-          <p className={`status-badge ${(product.status || "ACTIVE").toLowerCase()}`}>
-            {availabilityLabel(product.status)}
-          </p>
+          <p>Status: {availabilityLabel(product.status)}</p>
+          <p>Listing location: {product.city || "Not provided"}</p>
 
           <div className="product-views">
             <span>👁</span>
@@ -1868,11 +2033,10 @@ function ProductDetails() {
           <div className="seller-info">
             <strong>Seller Information</strong>
             <p>Seller: {seller.name || product.seller_name || "Unknown seller"}</p>
-            <p>Listing location: {product.city || "Not provided"}</p>
-            {seller.city && seller.city !== product.city && <p>Seller city: {seller.city}</p>}
+            <p>Seller city: {seller.city || "Not provided"}</p>
             <p>
-              Seller rating: {seller.rating
-                ? `${seller.rating} / 5 (${seller.review_count} reviews)`
+              Seller rating: {product.seller_rating?.average
+                ? `${product.seller_rating.average} / 5 (${product.seller_rating.count} reviews)`
                 : "No ratings yet"}
             </p>
             <p>
@@ -1889,6 +2053,14 @@ function ProductDetails() {
               ))}
             </div>
           )}
+
+          <div className="product-rating">
+            <strong>
+              Product rating: {product.rating?.average
+                ? `${product.rating.average} / 5 (${product.rating.count} reviews)`
+                : "No ratings yet"}
+            </strong>
+          </div>
 
           <button
             type="button"
@@ -1926,76 +2098,40 @@ function ProductDetails() {
 
           {messageStatus && <p className="contact-message">{messageStatus}</p>}
 
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => {
-              if (!localStorage.getItem("token")) {
-                navigate("/login");
-                return;
-              }
-              setShowReport(!showReport);
-              setReportStatus("");
-            }}
-          >
+          <button type="button" className="secondary" onClick={() => setShowReport((value) => !value)}>
             Report Product
           </button>
-
           {showReport && (
-            <form
-              className="contact-seller-form"
-              onSubmit={async (event) => {
-                event.preventDefault();
-                try {
-                  const response = await api.post(`/products/${id}/reports`, {
-                    reason: reportReason,
-                    details: reportDetails
-                  });
-                  setReportStatus(`Report submitted (#${response.data.report.id}).`);
-                  setShowReport(false);
-                } catch (reportError) {
-                  setReportStatus(
-                    reportError.response?.data?.error || "Could not submit report."
-                  );
-                }
-              }}
-            >
+            <form className="contact-seller-form" onSubmit={submitReport}>
               <label htmlFor="report-reason">Reason</label>
-              <select
-                id="report-reason"
-                value={reportReason}
-                onChange={(event) => setReportReason(event.target.value)}
-              >
-                <option value="SCAM">Potential scam</option>
+              <select id="report-reason" value={reportReason} onChange={(e) => setReportReason(e.target.value)}>
+                <option value="SCAM">Scam or fraud</option>
                 <option value="PROHIBITED">Prohibited item</option>
-                <option value="MISLEADING">Misleading listing</option>
                 <option value="DUPLICATE">Duplicate listing</option>
+                <option value="MISLEADING">Misleading information</option>
                 <option value="OTHER">Other</option>
               </select>
               <textarea
                 value={reportDetails}
-                onChange={(event) => setReportDetails(event.target.value)}
+                onChange={(e) => setReportDetails(e.target.value)}
+                placeholder="Add any useful details (optional)"
                 maxLength={1000}
-                placeholder="Add details (optional)"
               />
               <button type="submit">Submit Report</button>
-              <button type="button" className="secondary" onClick={() => setShowReport(false)}>
-                Cancel
-              </button>
             </form>
           )}
-          {reportStatus && <p className="notice">{reportStatus}</p>}
+          {reportStatus && <p role="status">{reportStatus}</p>}
         </div>
       </div>
 
       {product.reviews?.length > 0 && (
-        <section className="reviews-section">
-          <h2>Reviews ({product.review_count})</h2>
-          <p>Average rating: {product.rating} / 5</p>
+        <section className="product-reviews">
+          <h2>Recent Reviews</h2>
           {product.reviews.map((review) => (
-            <article className="review-card" key={review.id}>
+            <article key={review.id} className="review-card">
               <strong>{review.reviewer_name} · {"★".repeat(review.rating)}</strong>
-              <p>{review.comment || "No written feedback."}</p>
+              {review.comment && <p>{review.comment}</p>}
+              <small>{review.created_at ? new Date(review.created_at).toLocaleDateString("en-IN") : ""}</small>
             </article>
           ))}
         </section>

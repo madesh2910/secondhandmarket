@@ -1,12 +1,2 @@
-INSERT IGNORE INTO categories (name) VALUES
-  ('Electronics'),
-  ('Home & Furniture'),
-  ('Books'),
-  ('Sports & Outdoors'),
-  ('Fashion & Accessories'),
-  ('Appliances'),
-  ('Toys & Games'),
-  ('Vehicles'),
-  ('Other');
-
--- Register users through the application; never seed plaintext passwords.
+-- Optional sample category data is intentionally not inserted because categories
+-- are stored as product text in this MVP. Register users through the application.

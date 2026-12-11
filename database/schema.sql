@@ -1,4 +1,6 @@
--- Select your manually-created secondhand_marketplace schema in MySQL Workbench first.
+-- Select your manually-created secondhand_marketplace schema in MySQL Workbench.
+-- Existing installations should run backend/migrate_features.py instead.
+
 CREATE TABLE IF NOT EXISTS users (
   id BIGINT PRIMARY KEY AUTO_INCREMENT,
   name VARCHAR(120) NOT NULL,
@@ -8,8 +10,8 @@ CREATE TABLE IF NOT EXISTS users (
   city VARCHAR(100),
   role ENUM('USER','ADMIN') NOT NULL DEFAULT 'USER',
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
-  last_seen DATETIME NULL,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  last_seen DATETIME NULL
 );
 
 CREATE TABLE IF NOT EXISTS categories (
@@ -31,14 +33,14 @@ CREATE TABLE IF NOT EXISTS products (
   image_url VARCHAR(1000),
   attributes JSON NULL,
   view_count INT NOT NULL DEFAULT 0,
-  status ENUM('ACTIVE','RESERVED','SOLD') NOT NULL DEFAULT 'ACTIVE',
   is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
+  status ENUM('ACTIVE','RESERVED','SOLD') NOT NULL DEFAULT 'ACTIVE',
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   CONSTRAINT fk_products_seller FOREIGN KEY (seller_id) REFERENCES users(id),
-  INDEX idx_products_search (status, is_hidden, category, city),
+  INDEX idx_products_search (status, category, city),
   INDEX idx_products_price (price),
-  INDEX idx_products_seller (seller_id, created_at)
+  INDEX idx_products_visibility (is_hidden, status)
 );
 
 CREATE TABLE IF NOT EXISTS product_images (
@@ -47,8 +49,7 @@ CREATE TABLE IF NOT EXISTS product_images (
   image_url VARCHAR(1000) NOT NULL,
   sort_order INT NOT NULL DEFAULT 0,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  CONSTRAINT fk_product_images_product FOREIGN KEY (product_id)
-    REFERENCES products(id) ON DELETE CASCADE,
+  FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
   INDEX idx_product_images_order (product_id, sort_order)
 );
 
@@ -59,7 +60,8 @@ CREATE TABLE IF NOT EXISTS wishlists (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY uq_wishlist_user_product (user_id, product_id),
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-  FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+  FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+  INDEX idx_wishlists_product (product_id)
 );
 
 CREATE TABLE IF NOT EXISTS orders (
@@ -69,20 +71,21 @@ CREATE TABLE IF NOT EXISTS orders (
   product_id BIGINT NOT NULL,
   amount DECIMAL(12,2) NOT NULL,
   status ENUM('PENDING','PAID','CANCELLED') NOT NULL DEFAULT 'PENDING',
+  payment_provider VARCHAR(30) DEFAULT 'RAZORPAY',
+  payment_reference VARCHAR(120),
   order_status ENUM('PLACED','CONFIRMED','SHIPPED','DELIVERED','CANCELLED')
     NOT NULL DEFAULT 'PLACED',
   payment_status ENUM('PENDING','PAID','FAILED','REFUNDED')
     NOT NULL DEFAULT 'PENDING',
   tracking_number VARCHAR(120),
-  payment_provider VARCHAR(30) DEFAULT 'RAZORPAY',
-  payment_reference VARCHAR(120),
   payment_id VARCHAR(120),
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (buyer_id) REFERENCES users(id),
   FOREIGN KEY (seller_id) REFERENCES users(id),
   FOREIGN KEY (product_id) REFERENCES products(id),
   INDEX idx_orders_buyer (buyer_id, created_at),
-  INDEX idx_orders_seller (seller_id, created_at)
+  INDEX idx_orders_seller (seller_id, created_at),
+  INDEX idx_orders_lifecycle (order_status, payment_status)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -112,8 +115,9 @@ CREATE TABLE IF NOT EXISTS reviews (
   FOREIGN KEY (product_id) REFERENCES products(id),
   FOREIGN KEY (reviewer_id) REFERENCES users(id),
   FOREIGN KEY (seller_id) REFERENCES users(id),
+  CONSTRAINT ck_review_rating_range CHECK (rating BETWEEN 1 AND 5),
   INDEX idx_reviews_seller (seller_id, created_at),
-  CHECK (rating BETWEEN 1 AND 5)
+  INDEX idx_reviews_product (product_id, created_at)
 );
 
 CREATE TABLE IF NOT EXISTS product_reports (

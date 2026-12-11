@@ -16,7 +16,12 @@ class User(db.Model):
     phone = db.Column(db.String(30))
     city = db.Column(db.String(100))
     role = db.Column(db.Enum("USER", "ADMIN"), nullable=False, default="USER")
-    is_active = db.Column(db.Boolean, nullable=False, default=True)
+    is_active = db.Column(
+        db.Boolean,
+        nullable=False,
+        default=True,
+        server_default=db.true()
+    )
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     last_seen = db.Column(db.DateTime, nullable=True)
 
@@ -39,7 +44,6 @@ class User(db.Model):
             "email": self.email,
             "city": self.city,
             "role": self.role,
-            "is_active": self.is_active,
             "phone": self.phone,
             "is_online": self.is_online
         }
@@ -66,7 +70,7 @@ class Product(db.Model):
 
     id = db.Column(ID_TYPE, primary_key=True)
     seller_id = db.Column(
-        db.BigInteger,
+        ID_TYPE,
         db.ForeignKey("users.id"),
         nullable=False
     )
@@ -88,13 +92,18 @@ class Product(db.Model):
         default=0,
         server_default="0"
     )
+    is_hidden = db.Column(
+        db.Boolean,
+        nullable=False,
+        default=False,
+        server_default=db.false()
+    )
 
     status = db.Column(
         db.Enum("ACTIVE", "RESERVED", "SOLD"),
         default="ACTIVE",
         nullable=False
     )
-    is_hidden = db.Column(db.Boolean, nullable=False, default=False)
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(
@@ -113,23 +122,10 @@ class Product(db.Model):
     )
 
     def public(self):
-        image_list = [
-            {
-                "id": image.id,
-                "image_url": image.image_url,
-                "sort_order": image.sort_order
-            }
-            for image in self.images
-        ]
+        image_list = [image.image_url for image in self.images]
 
-        if self.image_url and not any(
-            image["image_url"] == self.image_url for image in image_list
-        ):
-            image_list.insert(0, {
-                "id": None,
-                "image_url": self.image_url,
-                "sort_order": -1
-            })
+        if self.image_url and self.image_url not in image_list:
+            image_list.insert(0, self.image_url)
 
         return {
             "id": self.id,
@@ -143,6 +139,14 @@ class Product(db.Model):
             "city": self.city,
             "image_url": self.image_url,
             "images": image_list,
+            "image_items": [
+                {
+                    "id": image.id,
+                    "image_url": image.image_url,
+                    "sort_order": image.sort_order
+                }
+                for image in self.images
+            ],
             "attributes": self.attributes or {},
             "status": self.status,
             "is_hidden": self.is_hidden,
@@ -159,7 +163,7 @@ class ProductImage(db.Model):
 
     id = db.Column(ID_TYPE, primary_key=True)
     product_id = db.Column(
-        db.BigInteger,
+        ID_TYPE,
         db.ForeignKey("products.id", ondelete="CASCADE"),
         nullable=False
     )
@@ -172,10 +176,13 @@ class ProductImage(db.Model):
 
 class Wishlist(db.Model):
     __tablename__ = "wishlists"
+    __table_args__ = (
+        db.UniqueConstraint("user_id", "product_id", name="uq_wishlist_user_product"),
+    )
 
     id = db.Column(ID_TYPE, primary_key=True)
-    user_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
-    product_id = db.Column(db.BigInteger, db.ForeignKey("products.id"), nullable=False)
+    user_id = db.Column(ID_TYPE, db.ForeignKey("users.id"), nullable=False)
+    product_id = db.Column(ID_TYPE, db.ForeignKey("products.id"), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 
@@ -183,24 +190,26 @@ class Order(db.Model):
     __tablename__ = "orders"
 
     id = db.Column(ID_TYPE, primary_key=True)
-    buyer_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
-    seller_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
-    product_id = db.Column(db.BigInteger, db.ForeignKey("products.id"), nullable=False)
+    buyer_id = db.Column(ID_TYPE, db.ForeignKey("users.id"), nullable=False)
+    seller_id = db.Column(ID_TYPE, db.ForeignKey("users.id"), nullable=False)
+    product_id = db.Column(ID_TYPE, db.ForeignKey("products.id"), nullable=False)
     amount = db.Column(db.Numeric(12, 2), nullable=False)
     status = db.Column(db.Enum("PENDING", "PAID", "CANCELLED"), default="PENDING")
+    payment_provider = db.Column(db.String(30), default="RAZORPAY")
+    payment_reference = db.Column(db.String(120))
     order_status = db.Column(
         db.Enum("PLACED", "CONFIRMED", "SHIPPED", "DELIVERED", "CANCELLED"),
         nullable=False,
-        default="PLACED"
+        default="PLACED",
+        server_default="PLACED"
     )
     payment_status = db.Column(
         db.Enum("PENDING", "PAID", "FAILED", "REFUNDED"),
         nullable=False,
-        default="PENDING"
+        default="PENDING",
+        server_default="PENDING"
     )
     tracking_number = db.Column(db.String(120))
-    payment_provider = db.Column(db.String(30), default="RAZORPAY")
-    payment_reference = db.Column(db.String(120))
     payment_id = db.Column(db.String(120))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -211,12 +220,11 @@ class Order(db.Model):
             "seller_id": self.seller_id,
             "product_id": self.product_id,
             "amount": float(self.amount),
-            "status": self.order_status,
+            "status": self.status,
             "order_status": self.order_status,
             "payment_status": self.payment_status,
             "tracking_number": self.tracking_number,
-            "payment_reference": self.payment_reference,
-            "payment_id": self.payment_id
+            "payment_reference": self.payment_reference
         }
 
 
@@ -224,9 +232,9 @@ class Message(db.Model):
     __tablename__ = "messages"
 
     id = db.Column(ID_TYPE, primary_key=True)
-    sender_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
-    receiver_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
-    product_id = db.Column(db.BigInteger, db.ForeignKey("products.id"), nullable=False)
+    sender_id = db.Column(ID_TYPE, db.ForeignKey("users.id"), nullable=False)
+    receiver_id = db.Column(ID_TYPE, db.ForeignKey("users.id"), nullable=False)
+    product_id = db.Column(ID_TYPE, db.ForeignKey("products.id"), nullable=False)
     message = db.Column(db.Text, nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -235,82 +243,56 @@ class Review(db.Model):
     __tablename__ = "reviews"
     __table_args__ = (
         db.UniqueConstraint("order_id", "reviewer_id", name="uq_review_order_reviewer"),
+        db.CheckConstraint("rating >= 1 AND rating <= 5", name="ck_review_rating_range"),
     )
 
     id = db.Column(ID_TYPE, primary_key=True)
-    order_id = db.Column(db.BigInteger, db.ForeignKey("orders.id"), nullable=False)
-    product_id = db.Column(db.BigInteger, db.ForeignKey("products.id"), nullable=False)
-    reviewer_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
-    seller_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
+    order_id = db.Column(ID_TYPE, db.ForeignKey("orders.id"), nullable=False)
+    product_id = db.Column(ID_TYPE, db.ForeignKey("products.id"), nullable=False)
+    reviewer_id = db.Column(ID_TYPE, db.ForeignKey("users.id"), nullable=False)
+    seller_id = db.Column(ID_TYPE, db.ForeignKey("users.id"), nullable=False)
     rating = db.Column(db.Integer, nullable=False)
     comment = db.Column(db.String(1000), nullable=False, default="")
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-    def public(self):
-        reviewer = db.session.get(User, self.reviewer_id)
-        return {
-            "id": self.id,
-            "order_id": self.order_id,
-            "product_id": self.product_id,
-            "reviewer_id": self.reviewer_id,
-            "reviewer_name": reviewer.name if reviewer else "Marketplace user",
-            "seller_id": self.seller_id,
-            "rating": self.rating,
-            "comment": self.comment,
-            "created_at": self.created_at.isoformat() if self.created_at else None
-        }
+    reviewer = db.relationship("User", foreign_keys=[reviewer_id])
+    seller = db.relationship("User", foreign_keys=[seller_id])
 
 
 class ProductReport(db.Model):
     __tablename__ = "product_reports"
 
     id = db.Column(ID_TYPE, primary_key=True)
-    product_id = db.Column(db.BigInteger, db.ForeignKey("products.id"), nullable=False)
-    reporter_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
+    product_id = db.Column(ID_TYPE, db.ForeignKey("products.id"), nullable=False)
+    reporter_id = db.Column(ID_TYPE, db.ForeignKey("users.id"), nullable=False)
     reason = db.Column(db.String(80), nullable=False)
     details = db.Column(db.String(1000), nullable=False, default="")
     status = db.Column(
         db.Enum("OPEN", "REVIEWED", "RESOLVED", "DISMISSED"),
         nullable=False,
-        default="OPEN"
+        default="OPEN",
+        server_default="OPEN"
     )
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-    def public(self):
-        reporter = db.session.get(User, self.reporter_id)
-        product = db.session.get(Product, self.product_id)
-        return {
-            "id": self.id,
-            "product_id": self.product_id,
-            "product_title": product.title if product else "Product unavailable",
-            "reporter_id": self.reporter_id,
-            "reporter_name": reporter.name if reporter else "Marketplace user",
-            "reason": self.reason,
-            "details": self.details,
-            "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None
-        }
+    product = db.relationship("Product")
+    reporter = db.relationship("User")
 
 
 class Notification(db.Model):
     __tablename__ = "notifications"
 
     id = db.Column(ID_TYPE, primary_key=True)
-    user_id = db.Column(db.BigInteger, db.ForeignKey("users.id"), nullable=False)
+    user_id = db.Column(
+        ID_TYPE,
+        db.ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False
+    )
     kind = db.Column(db.String(40), nullable=False)
     message = db.Column(db.String(500), nullable=False)
-    product_id = db.Column(db.BigInteger, db.ForeignKey("products.id"))
-    order_id = db.Column(db.BigInteger, db.ForeignKey("orders.id"))
-    is_read = db.Column(db.Boolean, nullable=False, default=False)
+    product_id = db.Column(ID_TYPE, db.ForeignKey("products.id"))
+    order_id = db.Column(ID_TYPE, db.ForeignKey("orders.id"))
+    is_read = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-    def public(self):
-        return {
-            "id": self.id,
-            "kind": self.kind,
-            "message": self.message,
-            "product_id": self.product_id,
-            "order_id": self.order_id,
-            "is_read": self.is_read,
-            "created_at": self.created_at.isoformat() if self.created_at else None
-        }
+    user = db.relationship("User")

@@ -1,23 +1,23 @@
 # Database documentation
+For a new installation, select the `secondhand_marketplace` schema and run
+`database/schema.sql`. Do not rerun this fresh-install file to upgrade a database.
+For an existing database, stop the Flask API, back it up and run
+`python migrate_features.py` from `backend/`. The migration introspects the current
+schema, adds only missing columns/tables, and is safe to rerun. It does not update,
+delete, or replace existing rows; new columns receive schema defaults.
 
-Run `database/schema.sql` after manually selecting the `secondhand_marketplace`
-MySQL schema. For an existing installation, back up first and apply
-`database/migrations/2026_marketplace_features.sql` once.
+Tables:
+- `users`: accounts, roles, active state and presence timestamps.
+- `categories`: managed category names and activation state.
+- `products`: listings, structured attributes, visibility, availability and view counts.
+- `product_images`: ordered gallery images for a listing.
+- `wishlists`: user/product saves.
+- `orders`: purchase requests, order lifecycle, tracking and payment verification.
+- `messages`: persistent buyer/seller conversations.
+- `reviews`: verified buyer ratings for products and sellers.
+- `product_reports`: user-submitted moderation reports.
+- `notifications`: persisted order, message, wishlist and moderation notifications.
 
-## Tables
-- `users`: account, role, active state, and last-seen timestamp.
-- `categories`: active/inactive category catalog.
-- `products`: listing details, condition, availability, JSON attributes, view count,
-  and moderation visibility.
-- `product_images`: ordered gallery images for listings.
-- `wishlists`: unique user/product saves.
-- `orders`: purchase history, fulfillment status, payment status, provider order/payment
-  IDs, and tracking number.
-- `messages`: persistent user-to-user product conversations.
-- `reviews`: one buyer rating per order after a paid order is delivered.
-- `product_reports`: user reports and their admin moderation state.
-- `notifications`: per-user message, order, wishlist, review, and payment activity.
-
-Indexes support listing filters, ordered galleries, conversations, seller reviews,
-notifications, and order history. Admin removals hide listings rather than deleting
-products that have order or moderation history.
+Product removal uses a visibility flag to preserve historical references.
+`database/queries.sql` contains example browse, filter, seller inventory and
+order-history queries.

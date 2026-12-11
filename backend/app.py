@@ -1,8 +1,8 @@
 
 import os
 import json
-import hmac
 import hashlib
+import hmac
 import cloudinary
 import cloudinary.uploader
 
@@ -21,9 +21,8 @@ from flask_jwt_extended import (
 )
 
 from flask_socketio import join_room
-from werkzeug.exceptions import RequestEntityTooLarge
 
-from sqlalchemy import or_, case, cast, func
+from sqlalchemy import or_, case, func
 from sqlalchemy.exc import IntegrityError
 
 from config import Config
@@ -43,20 +42,20 @@ def create_app(test_config=None):
 
     origins = app.config.get("CORS_ORIGINS", "*")
     if isinstance(origins, str):
-        origins = origins.split(",")
+        origins = [origin.strip() for origin in origins.split(",") if origin.strip()]
+    local_dev_origins = {
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    }
+    if local_dev_origins.intersection(origins):
+        origins = list(set(origins).union(local_dev_origins))
 
     CORS(app, origins=origins)
     db.init_app(app)
     jwt.init_app(app)
     socketio.init_app(app, cors_allowed_origins=origins)
 
-    @jwt.token_in_blocklist_loader
-    def reject_inactive_users(_header, payload):
-        user = db.session.get(User, int(payload["sub"]))
-        return not user or not user.is_active
-
-    if app.config.get("MAX_CONTENT_LENGTH") is None:
-        app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
+    app.config.setdefault("MAX_CONTENT_LENGTH", 26 * 1024 * 1024)
 
     cloudinary.config(
         cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
@@ -68,12 +67,105 @@ def create_app(test_config=None):
     def current_user_id():
         return int(get_jwt_identity())
 
+    @jwt.token_in_blocklist_loader
+    def inactive_user_token(_header, payload):
+        try:
+            user_id = int(payload["sub"])
+        except (KeyError, TypeError, ValueError):
+            return True
+
+        user = db.session.get(User, user_id)
+        return user is None or not user.is_active
+
     def error(message, code=400):
         return jsonify({"error": message}), code
 
-    @app.errorhandler(RequestEntityTooLarge)
-    def request_too_large(_exception):
-        return error("Upload request exceeds the 25 MB limit", 413)
+    def notification_public(notification):
+        return {
+            "id": notification.id,
+            "kind": notification.kind,
+            "message": notification.message,
+            "product_id": notification.product_id,
+            "order_id": notification.order_id,
+            "is_read": notification.is_read,
+            "created_at": (
+                notification.created_at.isoformat()
+                if notification.created_at else None
+            )
+        }
+
+    def add_notification(user_id, kind, message, product_id=None, order_id=None):
+        notification = Notification(
+            user_id=user_id,
+            kind=kind,
+            message=message,
+            product_id=product_id,
+            order_id=order_id
+        )
+        db.session.add(notification)
+        db.session.flush()
+        return notification
+
+    def emit_notification(notification):
+        socketio.emit(
+            "new_notification",
+            notification_public(notification),
+            room=f"user:{notification.user_id}"
+        )
+
+    def notify_wishlist_users(product, kind, message):
+        rows = Wishlist.query.filter_by(product_id=product.id).all()
+        return [
+            add_notification(
+                row.user_id, kind, message, product_id=product.id
+            )
+            for row in rows
+        ]
+
+    def parse_id_list(value, field_name):
+        if value in (None, ""):
+            return []
+
+        try:
+            values = json.loads(value) if isinstance(value, str) else value
+        except (TypeError, ValueError):
+            raise ValueError(f"{field_name} must be a JSON array")
+
+        if not isinstance(values, list):
+            raise ValueError(f"{field_name} must be a JSON array")
+
+        try:
+            parsed = [int(item) for item in values]
+        except (TypeError, ValueError):
+            raise ValueError(f"{field_name} must contain image IDs")
+
+        if len(parsed) != len(set(parsed)):
+            raise ValueError(f"{field_name} cannot contain duplicate IDs")
+
+        return parsed
+
+    def parse_bool(value, field_name):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("true", "1", "yes"):
+                return True
+            if normalized in ("false", "0", "no"):
+                return False
+        raise ValueError(f"{field_name} must be true or false")
+
+    def is_supported_image(image, extension):
+        header = image.stream.read(12)
+        image.stream.seek(0)
+
+        if header.startswith(b"\xff\xd8\xff"):
+            return extension in {"jpg", "jpeg"}
+        if header.startswith(b"\x89PNG\r\n\x1a\n"):
+            return extension == "png"
+        if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+            return extension == "webp"
+        return False
 
     def upload_product_images():
         images = request.files.getlist("images")
@@ -106,21 +198,11 @@ def create_app(test_config=None):
             file_size = image.stream.tell()
             image.stream.seek(0)
 
+            if file_size == 0 or not is_supported_image(image, extension):
+                return None, "The uploaded file is not a valid JPG, PNG or WEBP image"
+
             if file_size > 5 * 1024 * 1024:
                 return None, "Each image must be 5 MB or smaller"
-
-            signature = image.stream.read(12)
-            image.stream.seek(0)
-            valid_content = (
-                signature.startswith(b"\xff\xd8\xff")
-                or signature.startswith(b"\x89PNG\r\n\x1a\n")
-                or (
-                    signature.startswith(b"RIFF")
-                    and signature[8:12] == b"WEBP"
-                )
-            )
-            if not valid_content:
-                return None, "The uploaded file is not a valid JPG, PNG or WEBP image"
 
             if not os.getenv("CLOUDINARY_CLOUD_NAME"):
                 return None, "Cloudinary credentials are not configured"
@@ -170,17 +252,26 @@ def create_app(test_config=None):
         return cleaned
 
     def add_product_images(product, urls):
-        next_order = len(product.images)
         for index, url in enumerate(urls):
             product.images.append(
                 ProductImage(
                     image_url=url,
-                    sort_order=next_order + index
+                    sort_order=len(product.images) + index
                 )
             )
 
         if urls and not product.image_url:
             product.image_url = urls[0]
+
+    def product_public(product):
+        item = product.public()
+        item["seller"] = {
+            "id": product.seller.id,
+            "name": product.seller.name,
+            "city": product.seller.city or "Not provided",
+            "is_online": product.seller.is_online
+        } if product.seller else None
+        return item
 
     def message_public(message):
         sender = db.session.get(User, message.sender_id)
@@ -198,19 +289,10 @@ def create_app(test_config=None):
             )
         }
 
-    def add_notification(user_id, kind, message, product_id=None, order_id=None):
-        db.session.add(Notification(
-            user_id=user_id,
-            kind=kind,
-            message=message,
-            product_id=product_id,
-            order_id=order_id
-        ))
-
     def save_message(sender_id, product_id, receiver_id, message_text):
         product = db.session.get(Product, product_id)
 
-        if not product or product.is_hidden:
+        if not product:
             return None, "Product not found", 404
 
         if not message_text:
@@ -224,7 +306,7 @@ def create_app(test_config=None):
 
         receiver = db.session.get(User, receiver_id)
 
-        if not receiver or not receiver.is_active:
+        if not receiver:
             return None, "Receiver not found", 404
 
         # Every conversation must be between the product seller
@@ -255,16 +337,16 @@ def create_app(test_config=None):
         )
 
         db.session.add(new_message)
-        db.session.commit()
-
-        payload = message_public(new_message)
-        add_notification(
+        notification = add_notification(
             receiver_id,
             "message",
-            f"New message from {payload['sender_name']}",
+            f"New message about {product.title}",
             product_id=product_id
         )
         db.session.commit()
+        emit_notification(notification)
+
+        payload = message_public(new_message)
 
         socketio.emit(
             "new_message",
@@ -299,22 +381,31 @@ def create_app(test_config=None):
     def register():
         data = request.get_json(silent=True) or {}
 
-        name = str(data.get("name", "")).strip()
-        email = str(data.get("email", "")).strip().lower()
-        password = data.get("password")
-        if not name or not email or not isinstance(password, str):
+        required = ["name", "email", "password"]
+
+        if any(not str(data.get(k, "")).strip() for k in required):
             return error("name, email and password are required")
 
-        if len(password) < 8 or len(password) > 128:
-            return error("Password must contain 8–128 characters")
+        name = str(data["name"]).strip()
+        email = str(data["email"]).strip().lower()
+        password = str(data["password"])
 
-        if (
-            len(name) > 120
-            or len(email) > 190
-            or len(str(data.get("phone") or "")) > 30
-            or len(str(data.get("city") or "")) > 100
-        ):
-            return error("Name, email, or password is invalid")
+        if len(password) < 8:
+            return error("Password must contain at least 8 characters")
+
+        if len(email) > 190 or "@" not in email:
+            return error("Enter a valid email address")
+
+        if len(password) > 128:
+            return error("Password must be 128 characters or fewer")
+
+        if len(name) > 120:
+            return error("Name must be 120 characters or fewer")
+
+        phone = str(data.get("phone") or "").strip()
+        city = str(data.get("city") or "").strip()
+        if len(phone) > 30 or len(city) > 100:
+            return error("Phone or city is too long")
 
         if User.query.filter_by(email=email).first():
             return error("Email already registered", 409)
@@ -322,8 +413,8 @@ def create_app(test_config=None):
         user = User(
             name=name,
             email=email,
-            phone=data.get("phone"),
-            city=data.get("city"),
+            phone=phone or None,
+            city=city or None,
             last_seen=datetime.utcnow()
         )
 
@@ -347,9 +438,8 @@ def create_app(test_config=None):
 
         email = str(data.get("email", "")).strip().lower()
         user = User.query.filter_by(email=email).first()
-        password = data.get("password")
 
-        if not user or not user.is_active or not isinstance(password, str) or not user.check_password(password):
+        if not user or not user.is_active or not user.check_password(str(data.get("password") or "")):
             return error("Invalid email or password", 401)
 
         user.last_seen = datetime.utcnow()
@@ -458,29 +548,37 @@ def create_app(test_config=None):
             "stats": {
                 "total_listings": len(selling_products),
                 "active_listings": sum(
-                    p.status == "ACTIVE" for p in selling_products
+                    p.status == "ACTIVE" and not p.is_hidden
+                    for p in selling_products
                 ),
                 "sold_listings": sum(
                     p.status == "SOLD" for p in selling_products
                 ),
                 "products_bought": sum(
-                    o.payment_status == "PAID" for o in purchase_orders
+                    o.status == "PAID" for o in purchase_orders
                 ),
                 "pending_purchases": sum(
-                    o.payment_status == "PENDING" for o in purchase_orders
+                    o.status == "PENDING" for o in purchase_orders
                 ),
                 "completed_sales": sum(
-                    o.payment_status == "PAID" for o in sales_orders
+                    o.status == "PAID" for o in sales_orders
                 ),
                 "pending_sales": sum(
-                    o.payment_status == "PENDING" for o in sales_orders
+                    o.status == "PENDING" for o in sales_orders
                 ),
-                "total_product_views": sum(p.view_count or 0 for p in selling_products),
-                "sales_revenue": float(sum(
-                    (o.amount for o in sales_orders if o.payment_status == "PAID"),
+                "wishlist_count": len(wishlist_products),
+                "total_views": sum(p.view_count or 0 for p in selling_products),
+                "total_sales": float(sum(
+                    (o.amount for o in sales_orders if o.status == "PAID"),
                     Decimal("0")
                 )),
-                "wishlist_count": len(wishlist_products)
+                "seller_rating": (
+                    round(float(db.session.query(func.avg(Review.rating)).filter_by(
+                        seller_id=uid
+                    ).scalar()), 2)
+                    if db.session.query(Review.id).filter_by(seller_id=uid).first()
+                    else None
+                )
             }
         })
 
@@ -497,22 +595,24 @@ def create_app(test_config=None):
         if "name" in data:
             name = str(data["name"]).strip()
 
-            if not name or len(name) > 120:
-                return error("Name must contain 1–120 characters")
+            if not name:
+                return error("Name cannot be empty")
+            if len(name) > 120:
+                return error("Name must be 120 characters or fewer")
 
             user.name = name
 
         if "phone" in data:
-            phone = str(data["phone"]).strip()
+            phone = str(data["phone"] or "").strip()
             if len(phone) > 30:
-                return error("Phone must be 30 characters or less")
-            user.phone = phone
+                return error("Phone must be 30 characters or fewer")
+            user.phone = phone or None
 
         if "city" in data:
-            city = str(data["city"]).strip()
+            city = str(data["city"] or "").strip()
             if len(city) > 100:
-                return error("City must be 100 characters or less")
-            user.city = city
+                return error("City must be 100 characters or fewer")
+            user.city = city or None
 
         db.session.commit()
 
@@ -535,14 +635,6 @@ def create_app(test_config=None):
             "categories": [c.public() for c in categories]
         })
 
-    @app.get("/api/admin/categories")
-    @jwt_required()
-    def admin_list_categories():
-        if not require_admin():
-            return error("Admin access required", 403)
-        categories = Category.query.order_by(Category.name.asc()).all()
-        return jsonify({"categories": [category.public() for category in categories]})
-
     def require_admin():
         user = db.session.get(User, current_user_id())
 
@@ -550,153 +642,6 @@ def create_app(test_config=None):
             return None
 
         return user
-
-    @app.get("/api/admin/users")
-    @jwt_required()
-    def admin_users():
-        if not require_admin():
-            return error("Admin access required", 403)
-        users = User.query.order_by(User.created_at.desc()).limit(500).all()
-        return jsonify({"users": [user.public() for user in users]})
-
-    @app.patch("/api/admin/users/<int:user_id>")
-    @jwt_required()
-    def admin_update_user(user_id):
-        admin = require_admin()
-        if not admin:
-            return error("Admin access required", 403)
-        user = db.session.get(User, user_id)
-        if not user:
-            return error("User not found", 404)
-
-        data = request.get_json(silent=True) or {}
-        if "role" in data:
-            if data["role"] not in ("USER", "ADMIN"):
-                return error("Role must be USER or ADMIN")
-            if user.id == admin.id and data["role"] != "ADMIN":
-                return error("You cannot remove your own admin role")
-            user.role = data["role"]
-        if "is_active" in data:
-            active = data["is_active"]
-            if not isinstance(active, bool):
-                return error("is_active must be a boolean")
-            if user.id == admin.id and not active:
-                return error("You cannot deactivate your own account")
-            if not active and user.role == "ADMIN":
-                active_admins = User.query.filter_by(role="ADMIN", is_active=True).count()
-                if active_admins <= 1:
-                    return error("At least one active admin must remain")
-            user.is_active = active
-        db.session.commit()
-        return jsonify({"user": user.public()})
-
-    @app.get("/api/admin/products")
-    @jwt_required()
-    def admin_products():
-        if not require_admin():
-            return error("Admin access required", 403)
-        products = Product.query.order_by(Product.created_at.desc()).limit(500).all()
-        return jsonify({"products": [product.public() for product in products]})
-
-    @app.delete("/api/admin/products/<int:product_id>")
-    @jwt_required()
-    def admin_delete_product(product_id):
-        if not require_admin():
-            return error("Admin access required", 403)
-        product = db.session.get(Product, product_id)
-        if not product or product.is_hidden:
-            return error("Product not found", 404)
-        product.is_hidden = True
-        for row in Wishlist.query.filter_by(product_id=product_id).all():
-            add_notification(
-                row.user_id, "moderation",
-                f"{product.title} is no longer available",
-                product_id=product_id
-            )
-        db.session.commit()
-        return jsonify({"message": "Product removed from the marketplace"})
-
-    @app.get("/api/admin/reports")
-    @jwt_required()
-    def admin_reports():
-        if not require_admin():
-            return error("Admin access required", 403)
-        reports = ProductReport.query.order_by(
-            ProductReport.created_at.desc()
-        ).limit(500).all()
-        return jsonify({"reports": [report.public() for report in reports]})
-
-    @app.patch("/api/admin/reports/<int:report_id>")
-    @jwt_required()
-    def admin_update_report(report_id):
-        if not require_admin():
-            return error("Admin access required", 403)
-        report = db.session.get(ProductReport, report_id)
-        if not report:
-            return error("Report not found", 404)
-        status = (request.get_json(silent=True) or {}).get("status", "")
-        if status not in ("OPEN", "REVIEWED", "RESOLVED", "DISMISSED"):
-            return error("Invalid report status")
-        report.status = status
-        db.session.commit()
-        return jsonify({"report": report.public()})
-
-    @app.get("/api/seller/dashboard")
-    @jwt_required()
-    def seller_dashboard():
-        seller_id = current_user_id()
-        listings = Product.query.filter_by(seller_id=seller_id).order_by(
-            Product.created_at.desc()
-        ).all()
-        orders = Order.query.filter_by(seller_id=seller_id).order_by(
-            Order.created_at.desc()
-        ).all()
-        return jsonify({
-            "stats": {
-                "total_listings": len(listings),
-                "active_listings": sum(p.status == "ACTIVE" for p in listings),
-                "reserved_listings": sum(p.status == "RESERVED" for p in listings),
-                "sold_listings": sum(p.status == "SOLD" for p in listings),
-                "total_views": sum(p.view_count or 0 for p in listings),
-                "total_sales": sum(o.payment_status == "PAID" for o in orders),
-                "sales_revenue": float(sum(
-                    (o.amount for o in orders if o.payment_status == "PAID"),
-                    Decimal("0")
-                ))
-            },
-            "products": [p.public() for p in listings],
-            "orders": [o.public() for o in orders]
-        })
-
-    @app.get("/api/notifications")
-    @jwt_required()
-    def get_notifications():
-        notifications = Notification.query.filter_by(
-            user_id=current_user_id()
-        ).order_by(Notification.created_at.desc()).limit(100).all()
-        return jsonify({
-            "notifications": [item.public() for item in notifications],
-            "unread_count": sum(not item.is_read for item in notifications)
-        })
-
-    @app.patch("/api/notifications/<int:notification_id>/read")
-    @jwt_required()
-    def read_notification(notification_id):
-        notification = db.session.get(Notification, notification_id)
-        if not notification or notification.user_id != current_user_id():
-            return error("Notification not found", 404)
-        notification.is_read = True
-        db.session.commit()
-        return jsonify({"notification": notification.public()})
-
-    @app.patch("/api/notifications/read-all")
-    @jwt_required()
-    def read_all_notifications():
-        Notification.query.filter_by(
-            user_id=current_user_id(), is_read=False
-        ).update({"is_read": True})
-        db.session.commit()
-        return jsonify({"message": "Notifications marked as read"})
 
     @app.post("/api/categories")
     @jwt_required()
@@ -748,14 +693,13 @@ def create_app(test_config=None):
             if existing:
                 return error("Category already exists", 409)
 
-            previous_name = category.name
             category.name = name
-            Product.query.filter_by(category=previous_name).update(
-                {Product.category: name}, synchronize_session=False
-            )
 
         if "is_active" in data:
-            category.is_active = bool(data["is_active"])
+            try:
+                category.is_active = parse_bool(data["is_active"], "is_active")
+            except ValueError as exc:
+                return error(str(exc))
 
         db.session.commit()
 
@@ -790,16 +734,13 @@ def create_app(test_config=None):
         search = request.args.get("q", "").strip()
 
         if search:
-            if len(search) > 120:
-                return error("Search text must be 120 characters or less")
             term = f"%{search}%"
 
             q = q.filter(or_(
                 Product.title.ilike(term),
                 Product.description.ilike(term),
                 Product.category.ilike(term),
-                Product.city.ilike(term),
-                cast(Product.attributes, db.String).ilike(term)
+                Product.city.ilike(term)
             ))
 
         category = request.args.get("category", "").strip()
@@ -895,52 +836,42 @@ def create_app(test_config=None):
         result = []
 
         for product in products:
-            item = product.public()
-
-            item["seller"] = {
-                "id": product.seller.id,
-                "name": product.seller.name,
-                "city": product.seller.city or "Not provided",
-                "is_online": product.seller.is_online
-            } if product.seller else None
-
-            result.append(item)
+            result.append(product_public(product))
 
         return jsonify({"products": result})
 
     @app.get("/api/products/recent")
     def recent_products():
-        products = Product.query.filter_by(
-            status="ACTIVE",
-            is_hidden=False
-        ).order_by(
-            Product.created_at.desc()
-        ).limit(8).all()
+        requested_ids = request.args.get("ids")
+        if requested_ids:
+            try:
+                ids = [int(value) for value in requested_ids.split(",") if value.strip()]
+            except ValueError:
+                return error("Recently viewed IDs must be integers")
 
-        return jsonify({
-            "products": [p.public() for p in products]
-        })
+            ids = list(dict.fromkeys(ids))[:8]
+            if any(product_id <= 0 for product_id in ids):
+                return error("Recently viewed IDs must be positive")
 
-    @app.get("/api/products/recently-viewed")
-    def recently_viewed_products():
-        raw_ids = request.args.get("ids", "")
-        try:
-            ids = [int(value) for value in raw_ids.split(",") if value]
-        except ValueError:
-            return error("Product IDs must be integers")
-        ids = list(dict.fromkeys(ids))
-        if len(ids) > 8 or any(product_id <= 0 for product_id in ids):
-            return error("Provide up to 8 valid product IDs")
-        products = Product.query.filter(
-            Product.id.in_(ids),
-            Product.is_hidden.is_(False)
-        ).all() if ids else []
-        by_id = {product.id: product for product in products}
-        return jsonify({
-            "products": [
-                by_id[product_id].public()
-                for product_id in ids if product_id in by_id
+            found = Product.query.filter(
+                Product.id.in_(ids),
+                Product.is_hidden.is_(False)
+            ).all()
+            products_by_id = {product.id: product for product in found}
+            products = [
+                products_by_id[product_id]
+                for product_id in ids if product_id in products_by_id
             ]
+        else:
+            products = Product.query.filter_by(
+                status="ACTIVE",
+                is_hidden=False
+            ).order_by(
+                Product.created_at.desc()
+            ).limit(8).all()
+
+        return jsonify({
+            "products": [product_public(product) for product in products]
         })
 
     # --------------------------------------------------
@@ -960,26 +891,21 @@ def create_app(test_config=None):
         if any(not str(data.get(k, "")).strip() for k in required):
             return error("All product fields are required")
 
-        if (
-            len(data["title"].strip()) > 180
-            or len(data["category"].strip()) > 100
-            or len(data["city"].strip()) > 100
-            or len(data["description"].strip()) > 10000
-        ):
-            return error("Product title, category, city, or description is too long")
-
-        category = Category.query.filter(
-            func.lower(Category.name) == data["category"].strip().lower(),
-            Category.is_active.is_(True)
-        ).first()
-        if not category:
-            return error("Choose an active product category")
+        field_limits = {
+            "title": 180,
+            "description": 10000,
+            "category": 100,
+            "city": 100
+        }
+        for field, maximum in field_limits.items():
+            if len(str(data.get(field, "")).strip()) > maximum:
+                return error(f"{field.replace('_', ' ').capitalize()} must be {maximum} characters or fewer")
 
         try:
             price = Decimal(str(data["price"]))
 
-            if not price.is_finite() or price <= 0:
-                return error("Price must be greater than zero")
+            if not price.is_finite() or price <= 0 or price > Decimal("9999999999.99"):
+                return error("Price must be between 0.01 and 9999999999.99")
         except (InvalidOperation, ValueError):
             return error("Price must be numeric")
 
@@ -1000,7 +926,7 @@ def create_app(test_config=None):
             seller_id=current_user_id(),
             title=data["title"].strip(),
             description=data["description"].strip(),
-            category=category.name,
+            category=data["category"].strip(),
             item_condition=data["item_condition"],
             price=price,
             city=data["city"].strip(),
@@ -1044,41 +970,47 @@ def create_app(test_config=None):
             Product.id != product_id,
             Product.category == product.category
         ).order_by(
+            (Product.city == product.city).desc(),
+            func.abs(Product.price - product.price).asc(),
             Product.created_at.desc()
         ).limit(4).all()
 
-        product_data = product.public()
-
-        product_data["seller"] = {
-            "id": product.seller.id,
-            "name": product.seller.name,
-            "city": product.seller.city or "Not provided",
-            "is_online": product.seller.is_online,
-            "rating": db.session.query(func.avg(Review.rating)).filter(
-                Review.seller_id == product.seller_id
-            ).scalar(),
-            "review_count": Review.query.filter_by(
-                seller_id=product.seller_id
-            ).count()
-        } if product.seller else None
-        if product_data["seller"] and product_data["seller"]["rating"] is not None:
-            product_data["seller"]["rating"] = round(
-                float(product_data["seller"]["rating"]), 1
-            )
-        product_data["related_products"] = [p.public() for p in related]
+        product_data = product_public(product)
         review_rows = Review.query.filter_by(
             product_id=product_id
-        ).order_by(Review.created_at.desc()).all()
-        product_data["reviews"] = [review.public() for review in review_rows]
-        product_data["rating"] = (
-            round(sum(review.rating for review in review_rows) / len(review_rows), 1)
-            if review_rows else None
-        )
-        product_data["review_count"] = len(review_rows)
+        ).order_by(Review.created_at.desc()).limit(10).all()
+        product_rating = db.session.query(
+            func.avg(Review.rating),
+            func.count(Review.id)
+        ).filter_by(product_id=product_id).one()
+        seller_rating = db.session.query(
+            func.avg(Review.rating),
+            func.count(Review.id)
+        ).filter_by(seller_id=product.seller_id).one()
+        product_data["rating"] = {
+            "average": round(float(product_rating[0]), 2) if product_rating[0] else None,
+            "count": product_rating[1]
+        }
+        product_data["seller_rating"] = {
+            "average": round(float(seller_rating[0]), 2) if seller_rating[0] else None,
+            "count": seller_rating[1]
+        }
+        product_data["reviews"] = [
+            {
+                "id": review.id,
+                "rating": review.rating,
+                "comment": review.comment,
+                "reviewer_name": review.reviewer.name if review.reviewer else "Buyer",
+                "created_at": review.created_at.isoformat() if review.created_at else None
+            }
+            for review in review_rows
+        ]
+        related_data = [product_public(p) for p in related]
+        product_data["related_products"] = related_data
 
         return jsonify({
             "product": product_data,
-            "related_products": [p.public() for p in related]
+            "related_products": related_data
         })
 
     # --------------------------------------------------
@@ -1090,44 +1022,56 @@ def create_app(test_config=None):
     def update_product(product_id):
         product = db.session.get(Product, product_id)
 
-        if not product or product.is_hidden:
+        if not product:
             return error("Product not found", 404)
 
         if product.seller_id != current_user_id():
             return error("Not authorized", 403)
-
-        if product.status != "ACTIVE":
-            return error("Only active listings can be edited", 409)
 
         if request.content_type and "multipart/form-data" in request.content_type:
             data = request.form
         else:
             data = request.get_json(silent=True) or {}
 
+        if product.status == "SOLD":
+            return error("Sold listings cannot be edited", 409)
+
+        if product.status == "RESERVED" and any(
+            field in data for field in (
+                "title", "description", "category", "city", "price",
+                "item_condition", "attributes", "image_url",
+                "remove_image_ids", "remove_legacy_image"
+            )
+        ):
+            return error("Only availability can be changed while a listing is reserved", 409)
+
+        original_price = Decimal(str(product.price))
+        field_limits = {
+            "title": 180,
+            "description": 10000,
+            "category": 100,
+            "city": 100
+        }
         for field in ("title", "description", "category", "city"):
             if field in data:
                 value = str(data[field]).strip()
 
                 if not value:
                     return error(f"{field} cannot be empty")
+                if len(value) > field_limits[field]:
+                    return error(
+                        f"{field.replace('_', ' ').capitalize()} must be "
+                        f"{field_limits[field]} characters or fewer"
+                    )
 
-                if field == "category":
-                    category = Category.query.filter(
-                        func.lower(Category.name) == value.lower(),
-                        Category.is_active.is_(True)
-                    ).first()
-                    if not category and value.lower() != product.category.lower():
-                        return error("Choose an active product category")
-                    if category:
-                        value = category.name
                 setattr(product, field, value)
 
         if "price" in data:
             try:
                 price = Decimal(str(data["price"]))
 
-                if not price.is_finite() or price <= 0:
-                    return error("Price must be greater than zero")
+                if not price.is_finite() or price <= 0 or price > Decimal("9999999999.99"):
+                    return error("Price must be between 0.01 and 9999999999.99")
 
                 product.price = price
             except (InvalidOperation, ValueError):
@@ -1146,88 +1090,111 @@ def create_app(test_config=None):
                 return error(str(exc))
 
         if "image_url" in data:
-            product.image_url = data["image_url"]
+            return error("Upload an image file instead of setting an image URL")
 
-        if "remove_image_ids" in data:
-            try:
-                raw_remove_ids = data["remove_image_ids"]
-                remove_ids = (
-                    json.loads(raw_remove_ids)
-                    if isinstance(raw_remove_ids, str) else raw_remove_ids
-                )
-                if not isinstance(remove_ids, list) or any(
-                    not isinstance(image_id, int) for image_id in remove_ids
-                ):
-                    return error("remove_image_ids must be a list of image IDs")
-            except (ValueError, TypeError):
-                return error("remove_image_ids must be valid JSON")
+        try:
+            remove_image_ids = parse_id_list(
+                data.get("remove_image_ids"), "remove_image_ids"
+            )
+            remove_legacy_image = parse_bool(
+                data.get("remove_legacy_image", False),
+                "remove_legacy_image"
+            )
+        except ValueError as exc:
+            return error(str(exc))
 
-            existing_ids = {image.id for image in product.images}
-            if any(image_id not in existing_ids for image_id in remove_ids):
-                return error("One or more images do not belong to this product")
+        image_map = {image.id: image for image in product.images}
+        if any(image_id not in image_map for image_id in remove_image_ids):
+            return error("One or more image IDs do not belong to this listing")
 
-            for image in list(product.images):
-                if image.id in remove_ids:
-                    product.images.remove(image)
-
-        if "remove_image_urls" in data:
-            try:
-                raw_remove_urls = data["remove_image_urls"]
-                remove_urls = (
-                    json.loads(raw_remove_urls)
-                    if isinstance(raw_remove_urls, str) else raw_remove_urls
-                )
-                if not isinstance(remove_urls, list) or any(
-                    not isinstance(url, str) for url in remove_urls
-                ):
-                    return error("remove_image_urls must be a list of image URLs")
-            except (ValueError, TypeError):
-                return error("remove_image_urls must be valid JSON")
-            known_urls = {image.image_url for image in product.images}
-            if product.image_url:
-                known_urls.add(product.image_url)
-            if any(url not in known_urls for url in remove_urls):
-                return error("One or more image URLs do not belong to this product")
-            for image in list(product.images):
-                if image.image_url in remove_urls:
-                    product.images.remove(image)
-            if product.image_url in remove_urls:
-                product.image_url = None
-
+        uploaded_urls = []
         if request.files:
             urls, upload_error = upload_product_images()
 
             if upload_error:
                 return error(upload_error)
 
-            if len(product.images) + len(urls) > 5:
+            removed_count = len(remove_image_ids)
+            remaining_count = len(product.images) - removed_count
+            if product.image_url and all(
+                image.image_url != product.image_url for image in product.images
+            ) and not remove_legacy_image:
+                remaining_count += 1
+
+            if remaining_count + len(urls) > 5:
                 return error("A listing can have a maximum of 5 images")
 
-            add_product_images(product, urls)
+            uploaded_urls = urls
 
-        for field, max_length in (
-            ("title", 180), ("category", 100), ("city", 100),
-            ("description", 10000)
-        ):
-            if field in data and len(str(data[field]).strip()) > max_length:
-                return error(f"{field} is too long")
+        old_status = product.status
+        requested_status = data.get("status")
+        if requested_status not in (None, ""):
+            if requested_status not in ("ACTIVE", "RESERVED", "SOLD"):
+                return error("Status must be ACTIVE, RESERVED or SOLD")
+            if product.status == "SOLD" and requested_status != "SOLD":
+                return error("Sold listings cannot be reopened")
+            if product.status == "RESERVED" and requested_status == "ACTIVE":
+                pending_order = Order.query.filter(
+                    Order.product_id == product.id,
+                    Order.order_status.in_(("PLACED", "CONFIRMED", "SHIPPED"))
+                ).first()
+                if pending_order:
+                    return error("Cancel the active order before reopening this listing", 409)
+            product.status = requested_status
 
-        product.images.sort(key=lambda image: image.sort_order)
-        if product.images:
-            product.image_url = product.images[0].image_url
-        elif "image_url" not in data:
+        for image_id in remove_image_ids:
+            db.session.delete(image_map[image_id])
+
+        if remove_legacy_image:
             product.image_url = None
 
-        db.session.commit()
+        if uploaded_urls:
+            add_product_images(product, uploaded_urls)
 
-        return jsonify({"product": product.public()})
+        db.session.flush()
+        remaining_images = sorted(
+            [image for image in product.images if image.id not in remove_image_ids],
+            key=lambda image: (image.sort_order, image.id or 0)
+        )
+        for position, image in enumerate(remaining_images):
+            image.sort_order = position
+
+        remaining_urls = [image.image_url for image in remaining_images]
+        removed_urls = {
+            image_map[image_id].image_url for image_id in remove_image_ids
+        }
+        if remove_legacy_image or product.image_url in removed_urls:
+            product.image_url = remaining_urls[0] if remaining_urls else None
+        elif not product.image_url and remaining_urls:
+            product.image_url = remaining_urls[0]
+
+        status_notifications = []
+        if old_status != product.status:
+            status_notifications = notify_wishlist_users(
+                product,
+                "availability",
+                f"{product.title} is now {product.status.lower()}."
+            )
+
+        if "price" in data and product.price < original_price:
+            status_notifications.extend(notify_wishlist_users(
+                product,
+                "price_drop",
+                f"The price of {product.title} has been reduced."
+            ))
+
+        db.session.commit()
+        for notification in status_notifications:
+            emit_notification(notification)
+
+        return jsonify({"product": product_public(product)})
 
     @app.delete("/api/products/<int:product_id>")
     @jwt_required()
     def delete_product(product_id):
         product = db.session.get(Product, product_id)
 
-        if not product or product.is_hidden:
+        if not product:
             return error("Product not found", 404)
 
         if product.seller_id != current_user_id():
@@ -1236,50 +1203,24 @@ def create_app(test_config=None):
         if product.status != "ACTIVE":
             return error("Only active listings can be removed", 409)
 
-        has_history = (
-            Order.query.filter_by(product_id=product_id).first()
-            or Message.query.filter_by(product_id=product_id).first()
-            or ProductReport.query.filter_by(product_id=product_id).first()
-            or Notification.query.filter_by(product_id=product_id).first()
-        )
-        if has_history:
-            product.is_hidden = True
-        else:
-            db.session.delete(product)
+        product.is_hidden = True
         db.session.commit()
 
-        return jsonify({"message": "Listing deleted"})
+        return jsonify({"message": "Listing removed from public view"})
 
-    @app.patch("/api/products/<int:product_id>/status")
+    @app.post("/api/products/<int:product_id>/restore")
     @jwt_required()
-    def update_product_status(product_id):
+    def restore_product(product_id):
         product = db.session.get(Product, product_id)
-        if not product or product.is_hidden:
+        if not product:
             return error("Product not found", 404)
         if product.seller_id != current_user_id():
             return error("Not authorized", 403)
-
-        data = request.get_json(silent=True) or {}
-        status = str(data.get("status", "")).upper()
-        if status not in ("ACTIVE", "RESERVED", "SOLD"):
-            return error("Status must be ACTIVE, RESERVED or SOLD")
-        if product.status == "SOLD" and status != "SOLD":
-            return error("Sold listings cannot be reopened", 409)
-        if status == "ACTIVE" and Order.query.filter(
-            Order.product_id == product_id,
-            Order.order_status != "CANCELLED"
-        ).first():
-            return error("Cancel or complete the existing order before relisting", 409)
-
-        product.status = status
-        if status != "ACTIVE":
-            for row in Wishlist.query.filter_by(product_id=product.id).all():
-                add_notification(
-                    row.user_id, "wishlist", f"{product.title} is now {status.lower()}",
-                    product_id=product.id
-                )
+        if product.status != "ACTIVE":
+            return error("Only active listings can be restored", 409)
+        product.is_hidden = False
         db.session.commit()
-        return jsonify({"product": product.public()})
+        return jsonify({"product": product_public(product)})
 
     # --------------------------------------------------
     # WISHLIST
@@ -1312,18 +1253,26 @@ def create_app(test_config=None):
         if product.seller_id == current_user_id():
             return error("Cannot wishlist your own listing")
 
+        existing = Wishlist.query.filter_by(
+            user_id=current_user_id(),
+            product_id=product_id
+        ).first()
+        if existing:
+            return jsonify({"message": "Product is already in your wishlist"})
+
         try:
             db.session.add(Wishlist(
                 user_id=current_user_id(),
                 product_id=product_id
             ))
-            add_notification(
+            notification = add_notification(
                 product.seller_id,
                 "wishlist",
-                "A buyer added your listing to their wishlist",
+                "A buyer added your listing to their wishlist.",
                 product_id=product_id
             )
             db.session.commit()
+            emit_notification(notification)
         except IntegrityError:
             db.session.rollback()
 
@@ -1349,12 +1298,22 @@ def create_app(test_config=None):
     @jwt_required()
     def create_order():
         data = request.get_json(silent=True) or {}
+        product_id = data.get("product_id")
+        if isinstance(product_id, bool) or (
+            isinstance(product_id, float) and not product_id.is_integer()
+        ):
+            return error("A valid product_id is required")
+        try:
+            product_id = int(product_id)
+        except (TypeError, ValueError):
+            return error("A valid product_id is required")
 
         product = Product.query.filter_by(
-            id=data.get("product_id")
+            id=product_id,
+            is_hidden=False
         ).with_for_update().first()
 
-        if not product or product.is_hidden:
+        if not product:
             return error("Product not found", 404)
 
         if product.seller_id == current_user_id():
@@ -1370,26 +1329,27 @@ def create_app(test_config=None):
             seller_id=product.seller_id,
             product_id=product.id,
             amount=product.price,
-            status="PENDING"
+            status="PENDING",
+            order_status="PLACED",
+            payment_status="PENDING"
         )
 
         db.session.add(order)
-        db.session.commit()
-        add_notification(
+        notification = add_notification(
             product.seller_id,
             "order",
-            f"New purchase request for {product.title}",
-            product_id=product.id,
-            order_id=order.id
+            f"A buyer placed an order for {product.title}.",
+            product_id=product.id
         )
-        add_notification(
-            current_user_id(),
-            "order",
-            f"Your purchase request for {product.title} was created",
-            product_id=product.id,
-            order_id=order.id
+        wishlist_notifications = notify_wishlist_users(
+            product,
+            "availability",
+            f"{product.title} has been reserved."
         )
         db.session.commit()
+        emit_notification(notification)
+        for wishlist_notification in wishlist_notifications:
+            emit_notification(wishlist_notification)
 
         return jsonify({"order": order.public()}), 201
 
@@ -1417,6 +1377,13 @@ def create_app(test_config=None):
                 "product": product.public() if product else None,
                 "buyer_name": buyer.name if buyer else "Unknown",
                 "seller_name": seller.name if seller else "Unknown",
+                "has_reviewed": (
+                    Review.query.filter_by(
+                        order_id=order.id,
+                        reviewer_id=uid
+                    ).first() is not None
+                    if order.buyer_id == uid else False
+                ),
                 "order_type": (
                     "purchase" if order.buyer_id == uid else "sale"
                 )
@@ -1424,65 +1391,109 @@ def create_app(test_config=None):
 
         return jsonify({"orders": orders})
 
-    @app.patch("/api/orders/<int:order_id>")
+    @app.patch("/api/orders/<int:order_id>/status")
     @jwt_required()
-    def update_order(order_id):
+    def update_order_status(order_id):
+        order = db.session.get(Order, order_id)
+        if not order:
+            return error("Order not found", 404)
+        if order.seller_id != current_user_id():
+            return error("Only the seller can update this order", 403)
+
+        data = request.get_json(silent=True) or {}
+        next_status = str(data.get("order_status", "")).strip().upper()
+        allowed_transitions = {
+            "PLACED": {"CONFIRMED"},
+            "CONFIRMED": {"SHIPPED"},
+            "SHIPPED": {"DELIVERED"}
+        }
+        if next_status not in allowed_transitions.get(order.order_status, set()):
+            return error("Invalid order status transition", 409)
+        if next_status in ("SHIPPED", "DELIVERED") and order.payment_status != "PAID":
+            return error("Verify payment before shipping the order", 409)
+
+        tracking_number = str(data.get("tracking_number") or "").strip()
+        if next_status == "SHIPPED" and not tracking_number:
+            return error("A tracking number is required before shipping")
+        if len(tracking_number) > 120:
+            return error("Tracking number must be 120 characters or fewer")
+
+        order.order_status = next_status
+        if tracking_number:
+            order.tracking_number = tracking_number
+
+        product = db.session.get(Product, order.product_id)
+        wishlist_notifications = []
+        if next_status == "DELIVERED" and product:
+            product.status = "SOLD"
+            wishlist_notifications = notify_wishlist_users(
+                product,
+                "availability",
+                f"{product.title} has been sold."
+            )
+
+        notification = add_notification(
+            order.buyer_id,
+            "order",
+            f"Order #{order.id} is now {next_status.lower()}.",
+            product_id=order.product_id,
+            order_id=order.id
+        )
+        db.session.commit()
+        emit_notification(notification)
+        for wishlist_notification in wishlist_notifications:
+            emit_notification(wishlist_notification)
+
+        return jsonify({"order": order.public()})
+
+    @app.post("/api/orders/<int:order_id>/cancel")
+    @jwt_required()
+    def cancel_order(order_id):
         order = db.session.get(Order, order_id)
         if not order:
             return error("Order not found", 404)
         user_id = current_user_id()
         if user_id not in (order.buyer_id, order.seller_id):
             return error("Not authorized", 403)
+        if order.order_status not in ("PLACED", "CONFIRMED"):
+            return error("This order can no longer be cancelled", 409)
+        if order.payment_status == "PAID":
+            return error("Paid orders require a verified refund before cancellation", 409)
 
-        data = request.get_json(silent=True) or {}
-        action = data.get("action")
+        order.order_status = "CANCELLED"
+        order.status = "CANCELLED"
         product = db.session.get(Product, order.product_id)
-
-        if action == "cancel":
-            if order.payment_status == "PAID" or order.order_status in (
-                "SHIPPED", "DELIVERED", "CANCELLED"
-            ):
-                return error("This order can no longer be cancelled", 409)
-            order.order_status = "CANCELLED"
-            order.status = "CANCELLED"
-            if product and product.status == "RESERVED":
+        if product and product.status == "RESERVED":
+            other_open_order = Order.query.filter(
+                Order.product_id == order.product_id,
+                Order.id != order.id,
+                Order.order_status.in_(("PLACED", "CONFIRMED", "SHIPPED"))
+            ).first()
+            if not other_open_order:
                 product.status = "ACTIVE"
-        elif user_id == order.seller_id and action in (
-            "confirm", "ship", "deliver"
-        ):
-            allowed = {
-                ("PLACED", "confirm"): "CONFIRMED",
-                ("CONFIRMED", "ship"): "SHIPPED",
-                ("SHIPPED", "deliver"): "DELIVERED"
-            }
-            next_status = allowed.get((order.order_status, action))
-            if not next_status:
-                return error("Invalid order status transition", 409)
-            if action == "ship":
-                if order.payment_status != "PAID":
-                    return error("Payment must be verified before shipment", 409)
-                tracking_number = str(data.get("tracking_number", "")).strip()
-                if not tracking_number or len(tracking_number) > 120:
-                    return error("A valid tracking number is required to ship")
-                order.tracking_number = tracking_number
-            order.order_status = next_status
-            if action == "deliver" and product:
-                product.status = "SOLD"
+                wishlist_notifications = notify_wishlist_users(
+                    product,
+                    "availability",
+                    f"{product.title} is available again."
+                )
+            else:
+                wishlist_notifications = []
         else:
-            return error("Unsupported order action", 400)
+            wishlist_notifications = []
 
-        db.session.commit()
-        recipient_id = (
-            order.seller_id if user_id == order.buyer_id else order.buyer_id
-        )
-        add_notification(
-            recipient_id,
+        other_user_id = order.seller_id if user_id == order.buyer_id else order.buyer_id
+        notification = add_notification(
+            other_user_id,
             "order",
-            f"Order #{order.id} is now {order.order_status.lower()}",
+            f"Order #{order.id} was cancelled.",
             product_id=order.product_id,
             order_id=order.id
         )
         db.session.commit()
+        emit_notification(notification)
+        for wishlist_notification in wishlist_notifications:
+            emit_notification(wishlist_notification)
+
         return jsonify({"order": order.public()})
 
     @app.post("/api/orders/<int:order_id>/reviews")
@@ -1491,21 +1502,32 @@ def create_app(test_config=None):
         order = db.session.get(Order, order_id)
         if not order or order.buyer_id != current_user_id():
             return error("Order not found", 404)
-        if order.payment_status != "PAID" or order.order_status != "DELIVERED":
+        if order.order_status != "DELIVERED":
             return error("You can review an order after it is delivered", 409)
+        if order.payment_status != "PAID":
+            return error("Only verified paid orders can be reviewed", 409)
         if Review.query.filter_by(
-            order_id=order_id, reviewer_id=current_user_id()
+            order_id=order.id,
+            reviewer_id=current_user_id()
         ).first():
-            return error("You have already reviewed this order", 409)
+            return error("This order has already been reviewed", 409)
 
         data = request.get_json(silent=True) or {}
+        raw_rating = data.get("rating")
+        if isinstance(raw_rating, bool) or (
+            isinstance(raw_rating, float) and not raw_rating.is_integer()
+        ):
+            return error("Rating must be a whole number from 1 to 5")
         try:
-            rating = int(data.get("rating"))
+            rating = int(raw_rating)
         except (TypeError, ValueError):
-            return error("Rating must be an integer from 1 to 5")
-        comment = str(data.get("comment", "")).strip()
-        if rating < 1 or rating > 5 or len(comment) > 1000:
-            return error("Rating must be 1–5 and comment must be under 1000 characters")
+            return error("Rating must be a whole number from 1 to 5")
+        if rating < 1 or rating > 5:
+            return error("Rating must be a whole number from 1 to 5")
+
+        comment = str(data.get("comment") or "").strip()
+        if len(comment) > 1000:
+            return error("Review must be 1000 characters or fewer")
 
         review = Review(
             order_id=order.id,
@@ -1516,32 +1538,25 @@ def create_app(test_config=None):
             comment=comment
         )
         db.session.add(review)
-        add_notification(
+        notification = add_notification(
             order.seller_id,
             "review",
-            f"You received a {rating}-star seller review",
+            f"You received a {rating}-star review.",
             product_id=order.product_id,
             order_id=order.id
         )
-        db.session.commit()
-        return jsonify({"review": review.public()}), 201
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            return error("This order has already been reviewed", 409)
+        emit_notification(notification)
 
-    @app.get("/api/sellers/<int:seller_id>/reviews")
-    def seller_reviews(seller_id):
-        seller = db.session.get(User, seller_id)
-        if not seller:
-            return error("Seller not found", 404)
-        reviews = Review.query.filter_by(seller_id=seller_id).order_by(
-            Review.created_at.desc()
-        ).limit(100).all()
-        return jsonify({
-            "reviews": [review.public() for review in reviews],
-            "rating": (
-                round(sum(review.rating for review in reviews) / len(reviews), 1)
-                if reviews else None
-            ),
-            "review_count": len(reviews)
-        })
+        return jsonify({"review": {
+            "id": review.id,
+            "rating": review.rating,
+            "comment": review.comment
+        }}), 201
 
     @app.post("/api/products/<int:product_id>/reports")
     @jwt_required()
@@ -1551,22 +1566,25 @@ def create_app(test_config=None):
             return error("Product not found", 404)
         if product.seller_id == current_user_id():
             return error("You cannot report your own listing")
-        if ProductReport.query.filter_by(
-            product_id=product_id,
-            reporter_id=current_user_id(),
-            status="OPEN"
-        ).first():
-            return error("You already have an open report for this listing", 409)
+
         data = request.get_json(silent=True) or {}
-        reason = str(data.get("reason", "")).strip()
-        details = str(data.get("details", "")).strip()
+        reason = str(data.get("reason") or "").strip()
+        details = str(data.get("details") or "").strip()
         allowed_reasons = {
-            "SCAM", "PROHIBITED", "MISLEADING", "DUPLICATE", "OTHER"
+            "SCAM", "PROHIBITED", "DUPLICATE", "MISLEADING", "OTHER"
         }
         if reason not in allowed_reasons:
             return error("Choose a valid report reason")
         if len(details) > 1000:
-            return error("Report details must be 1000 characters or less")
+            return error("Report details must be 1000 characters or fewer")
+        existing = ProductReport.query.filter_by(
+            product_id=product_id,
+            reporter_id=current_user_id(),
+            status="OPEN"
+        ).first()
+        if existing:
+            return error("You already have an open report for this product", 409)
+
         report = ProductReport(
             product_id=product_id,
             reporter_id=current_user_id(),
@@ -1574,8 +1592,248 @@ def create_app(test_config=None):
             details=details
         )
         db.session.add(report)
+        db.session.flush()
+        admin_notifications = [
+            add_notification(
+                admin.id,
+                "report",
+                f"A product report was submitted for {product.title}.",
+                product_id=product_id
+            )
+            for admin in User.query.filter_by(role="ADMIN", is_active=True).all()
+        ]
         db.session.commit()
-        return jsonify({"report": report.public()}), 201
+        for notification in admin_notifications:
+            emit_notification(notification)
+
+        return jsonify({"message": "Report submitted for review"}), 201
+
+    @app.get("/api/notifications")
+    @jwt_required()
+    def list_notifications():
+        user_id = current_user_id()
+        rows = Notification.query.filter_by(
+            user_id=user_id
+        ).order_by(Notification.created_at.desc()).limit(50).all()
+        unread_count = Notification.query.filter_by(
+            user_id=user_id,
+            is_read=False
+        ).count()
+        return jsonify({
+            "notifications": [notification_public(row) for row in rows],
+            "unread_count": unread_count
+        })
+
+    @app.patch("/api/notifications/<int:notification_id>")
+    @jwt_required()
+    def mark_notification_read(notification_id):
+        notification = db.session.get(Notification, notification_id)
+        if not notification or notification.user_id != current_user_id():
+            return error("Notification not found", 404)
+        notification.is_read = True
+        db.session.commit()
+        return jsonify({"notification": notification_public(notification)})
+
+    @app.post("/api/notifications/read-all")
+    @jwt_required()
+    def mark_all_notifications_read():
+        Notification.query.filter_by(
+            user_id=current_user_id(),
+            is_read=False
+        ).update({"is_read": True}, synchronize_session=False)
+        db.session.commit()
+        return jsonify({"message": "Notifications marked as read"})
+
+    # --------------------------------------------------
+    # ADMIN MANAGEMENT
+    # --------------------------------------------------
+
+    @app.get("/api/admin/dashboard")
+    @jwt_required()
+    def admin_dashboard():
+        if not require_admin():
+            return error("Admin access required", 403)
+
+        return jsonify({
+            "users": User.query.count(),
+            "active_users": User.query.filter_by(is_active=True).count(),
+            "products": Product.query.count(),
+            "active_products": Product.query.filter_by(
+                status="ACTIVE",
+                is_hidden=False
+            ).count(),
+            "open_reports": ProductReport.query.filter_by(status="OPEN").count(),
+            "orders": Order.query.count(),
+            "paid_orders": Order.query.filter_by(payment_status="PAID").count()
+        })
+
+    @app.get("/api/admin/categories")
+    @jwt_required()
+    def admin_categories():
+        if not require_admin():
+            return error("Admin access required", 403)
+        categories = Category.query.order_by(Category.name.asc()).all()
+        return jsonify({"categories": [category.public() for category in categories]})
+
+    @app.get("/api/admin/users")
+    @jwt_required()
+    def admin_users():
+        if not require_admin():
+            return error("Admin access required", 403)
+
+        users = User.query.order_by(User.created_at.desc()).limit(500).all()
+        return jsonify({"users": [{
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "city": user.city,
+            "role": user.role,
+            "is_active": user.is_active,
+            "created_at": user.created_at.isoformat() if user.created_at else None
+        } for user in users]})
+
+    @app.patch("/api/admin/users/<int:user_id>")
+    @jwt_required()
+    def admin_update_user(user_id):
+        admin = require_admin()
+        if not admin:
+            return error("Admin access required", 403)
+        user = db.session.get(User, user_id)
+        if not user:
+            return error("User not found", 404)
+
+        data = request.get_json(silent=True) or {}
+        if "role" in data:
+            role = str(data["role"]).strip().upper()
+            if role not in ("USER", "ADMIN"):
+                return error("Role must be USER or ADMIN")
+            if user.id == admin.id and role != "ADMIN":
+                return error("You cannot remove your own admin role", 409)
+            user.role = role
+
+        if "is_active" in data:
+            try:
+                is_active = parse_bool(data["is_active"], "is_active")
+            except ValueError as exc:
+                return error(str(exc))
+            if user.id == admin.id and not is_active:
+                return error("You cannot deactivate your own account", 409)
+            user.is_active = is_active
+
+        db.session.commit()
+        return jsonify({"user": {
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "role": user.role,
+            "is_active": user.is_active
+        }})
+
+    @app.get("/api/admin/products")
+    @jwt_required()
+    def admin_products():
+        if not require_admin():
+            return error("Admin access required", 403)
+        products = Product.query.order_by(Product.created_at.desc()).limit(500).all()
+        return jsonify({"products": [product_public(product) for product in products]})
+
+    @app.patch("/api/admin/products/<int:product_id>")
+    @jwt_required()
+    def admin_update_product(product_id):
+        if not require_admin():
+            return error("Admin access required", 403)
+        product = db.session.get(Product, product_id)
+        if not product:
+            return error("Product not found", 404)
+
+        data = request.get_json(silent=True) or {}
+        old_status = product.status
+        old_hidden = product.is_hidden
+        if "status" in data:
+            status = str(data["status"]).strip().upper()
+            if status not in ("ACTIVE", "RESERVED", "SOLD"):
+                return error("Status must be ACTIVE, RESERVED or SOLD")
+            if status == "ACTIVE" and Order.query.filter(
+                Order.product_id == product.id,
+                Order.order_status.in_(("PLACED", "CONFIRMED", "SHIPPED"))
+            ).first():
+                return error("Cancel the active order before reopening this listing", 409)
+            product.status = status
+
+        if "is_hidden" in data:
+            try:
+                product.is_hidden = parse_bool(data["is_hidden"], "is_hidden")
+            except ValueError as exc:
+                return error(str(exc))
+
+        notifications = []
+        if product.status != old_status:
+            notifications.extend(notify_wishlist_users(
+                product,
+                "availability",
+                f"{product.title} is now {product.status.lower()}."
+            ))
+        elif product.is_hidden != old_hidden:
+            visibility = "no longer available" if product.is_hidden else "available again"
+            notifications.extend(notify_wishlist_users(
+                product,
+                "availability",
+                f"{product.title} is {visibility}."
+            ))
+        db.session.commit()
+        for notification in notifications:
+            emit_notification(notification)
+        return jsonify({"product": product_public(product)})
+
+    @app.get("/api/admin/reports")
+    @jwt_required()
+    def admin_reports():
+        if not require_admin():
+            return error("Admin access required", 403)
+        reports = ProductReport.query.order_by(
+            ProductReport.created_at.desc()
+        ).limit(500).all()
+        return jsonify({"reports": [{
+            "id": report.id,
+            "product_id": report.product_id,
+            "product_title": report.product.title if report.product else "Unavailable",
+            "reporter_id": report.reporter_id,
+            "reporter_name": report.reporter.name if report.reporter else "Unavailable",
+            "reason": report.reason,
+            "details": report.details,
+            "status": report.status,
+            "created_at": report.created_at.isoformat() if report.created_at else None
+        } for report in reports]})
+
+    @app.patch("/api/admin/reports/<int:report_id>")
+    @jwt_required()
+    def admin_update_report(report_id):
+        if not require_admin():
+            return error("Admin access required", 403)
+        report = db.session.get(ProductReport, report_id)
+        if not report:
+            return error("Report not found", 404)
+        data = request.get_json(silent=True) or {}
+        status = str(data.get("status", "")).strip().upper()
+        if status not in ("OPEN", "REVIEWED", "RESOLVED", "DISMISSED"):
+            return error("Invalid report status")
+        report.status = status
+        notification = add_notification(
+            report.reporter_id,
+            "report",
+            f"Your report for {report.product.title if report.product else 'a product'} is {status.lower()}."
+        )
+        db.session.commit()
+        emit_notification(notification)
+        return jsonify({"id": report.id, "status": report.status})
+
+    @app.get("/api/admin/orders")
+    @jwt_required()
+    def admin_orders():
+        if not require_admin():
+            return error("Admin access required", 403)
+        orders = Order.query.order_by(Order.created_at.desc()).limit(500).all()
+        return jsonify({"orders": [order.public() for order in orders]})
 
     # --------------------------------------------------
     # IMAGE UPLOAD ENDPOINT
@@ -1584,9 +1842,10 @@ def create_app(test_config=None):
     @app.post("/api/uploads/image")
     @jwt_required()
     def upload_image():
-        image = request.files.get("image")
-
-        if not image:
+        images = request.files.getlist("images")
+        if not images and request.files.get("image"):
+            images = [request.files.get("image")]
+        if not images:
             return error("Image file is required")
 
         urls, upload_error = upload_product_images()
@@ -1594,7 +1853,10 @@ def create_app(test_config=None):
         if upload_error:
             return error(upload_error)
 
-        return jsonify({"image_url": urls[0]}), 201
+        return jsonify({
+            "image_url": urls[0] if urls else None,
+            "image_urls": urls
+        }), 201
 
     # --------------------------------------------------
     # MESSAGING
@@ -1730,12 +1992,21 @@ def create_app(test_config=None):
     @jwt_required()
     def create_payment_order():
         data = request.get_json(silent=True) or {}
-        order = db.session.get(Order, data.get("order_id"))
+        raw_order_id = data.get("order_id")
+        if isinstance(raw_order_id, bool) or (
+            isinstance(raw_order_id, float) and not raw_order_id.is_integer()
+        ):
+            return error("A valid order_id is required")
+        try:
+            order_id = int(raw_order_id)
+        except (TypeError, ValueError):
+            return error("A valid order_id is required")
+        order = db.session.get(Order, order_id)
 
         if not order or order.buyer_id != current_user_id():
             return error("Order not found", 404)
 
-        if order.payment_status not in ("PENDING", "FAILED") or order.order_status == "CANCELLED":
+        if order.status != "PENDING" or order.payment_status != "PENDING":
             return error("Order is not pending", 409)
 
         key_id = os.getenv("RAZORPAY_KEY_ID")
@@ -1756,8 +2027,6 @@ def create_app(test_config=None):
             })
 
             order.payment_reference = razorpay_order["id"]
-            order.payment_status = "PENDING"
-            order.status = "PENDING"
             db.session.commit()
 
             return jsonify({
@@ -1773,160 +2042,82 @@ def create_app(test_config=None):
     @jwt_required()
     def verify_payment():
         data = request.get_json(silent=True) or {}
-        order = db.session.get(Order, data.get("order_id"))
+        raw_order_id = data.get("order_id")
+        if isinstance(raw_order_id, bool) or (
+            isinstance(raw_order_id, float) and not raw_order_id.is_integer()
+        ):
+            return error("A valid order_id is required")
+        try:
+            order_id = int(raw_order_id)
+        except (TypeError, ValueError):
+            return error("A valid order_id is required")
+
+        order = db.session.get(Order, order_id)
         if not order or order.buyer_id != current_user_id():
             return error("Order not found", 404)
-        if order.payment_status == "PAID":
-            if data.get("razorpay_payment_id") == order.payment_id:
-                return jsonify({"order": order.public()})
-            return error("Order has already been paid", 409)
-        if order.payment_status not in ("PENDING", "FAILED") or order.order_status == "CANCELLED":
-            return error("Order is not awaiting payment", 409)
+        if order.status == "CANCELLED" or order.order_status == "CANCELLED":
+            return error("Cancelled orders cannot be paid", 409)
 
-        key_id = os.getenv("RAZORPAY_KEY_ID")
+        payment_id = str(data.get("razorpay_payment_id") or "").strip()
+        signature = str(data.get("razorpay_signature") or "").strip()
         secret = os.getenv("RAZORPAY_KEY_SECRET")
-        razorpay_order_id = str(data.get("razorpay_order_id", ""))
-        payment_id = str(data.get("razorpay_payment_id", ""))
-        signature = str(data.get("razorpay_signature", ""))
-        if not key_id or not secret:
-            return error("Razorpay credentials are not configured", 503)
-        if (
-            not order.payment_reference
-            or razorpay_order_id != order.payment_reference
-            or not payment_id
-            or not signature
-        ):
-            return error("Payment details do not match this order", 400)
+        if not order.payment_reference or not payment_id or not signature or not secret:
+            return error("Payment verification details are incomplete")
+        if len(payment_id) > 120 or len(signature) != 64:
+            return error("Payment verification details are invalid")
+        try:
+            bytes.fromhex(signature)
+        except ValueError:
+            return error("Payment signature must be hexadecimal")
 
+        signed_payload = f"{order.payment_reference}|{payment_id}".encode("utf-8")
         expected_signature = hmac.new(
             secret.encode("utf-8"),
-            f"{razorpay_order_id}|{payment_id}".encode("utf-8"),
+            signed_payload,
             hashlib.sha256
         ).hexdigest()
         if not hmac.compare_digest(expected_signature, signature):
             return error("Payment signature verification failed", 400)
 
-        try:
-            import razorpay
+        if order.payment_status != "PAID":
+            key_id = os.getenv("RAZORPAY_KEY_ID")
+            if not key_id:
+                return error("Razorpay credentials are not configured", 503)
+            try:
+                import razorpay
 
-            client = razorpay.Client(auth=(key_id, secret))
-            payment = client.payment.fetch(payment_id)
-        except Exception:
-            app.logger.exception("Razorpay payment verification failed")
-            return error("Could not verify payment with Razorpay", 502)
+                client = razorpay.Client(auth=(key_id, secret))
+                provider_payment = client.payment.fetch(payment_id)
+            except Exception:
+                app.logger.exception("Razorpay payment status lookup failed")
+                return error("Payment status could not be verified. Please retry.", 503)
 
-        if (
-            payment.get("order_id") != order.payment_reference
-            or payment.get("status") != "captured"
-            or payment.get("currency") != "INR"
-            or int(payment.get("amount", -1)) != int(order.amount * 100)
-        ):
-            return error("Payment is not captured for the expected amount", 409)
+            expected_amount = int(order.amount * 100)
+            if (
+                provider_payment.get("order_id") != order.payment_reference
+                or provider_payment.get("amount") != expected_amount
+                or provider_payment.get("status") != "captured"
+            ):
+                return error("Payment has not been captured for this order", 409)
+
+        if order.payment_status == "PAID":
+            if order.payment_id == payment_id:
+                return jsonify({"order": order.public(), "verified": True})
+            return error("A different payment is already recorded for this order", 409)
 
         order.payment_status = "PAID"
         order.status = "PAID"
         order.payment_id = payment_id
-        order.order_status = "CONFIRMED"
-        db.session.commit()
-        add_notification(
+        notification = add_notification(
             order.seller_id,
-            "order",
-            f"Payment received for order #{order.id}",
+            "payment",
+            f"Payment for order #{order.id} was verified.",
             product_id=order.product_id,
             order_id=order.id
         )
         db.session.commit()
-        return jsonify({"order": order.public()})
-
-    @app.post("/api/payments/webhook")
-    def razorpay_webhook():
-        webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET")
-        signature = request.headers.get("X-Razorpay-Signature", "")
-        if not webhook_secret:
-            return error("Razorpay webhook secret is not configured", 503)
-        expected = hmac.new(
-            webhook_secret.encode("utf-8"),
-            request.get_data(cache=True),
-            hashlib.sha256
-        ).hexdigest()
-        if not signature or not hmac.compare_digest(expected, signature):
-            return error("Invalid webhook signature", 401)
-
-        payload = request.get_json(silent=True) or {}
-        event = payload.get("event")
-        if event not in ("payment.captured", "order.paid", "payment.failed"):
-            return jsonify({"message": "Event ignored"})
-
-        payment = (
-            payload.get("payload", {})
-            .get("payment", {})
-            .get("entity", {})
-        )
-        razorpay_order_id = payment.get("order_id")
-        payment_id = payment.get("id")
-        if not razorpay_order_id or not payment_id:
-            return error("Webhook payment details are incomplete")
-
-        order = Order.query.filter_by(
-            payment_reference=razorpay_order_id
-        ).with_for_update().first()
-        if not order:
-            return error("Marketplace order not found", 404)
-        try:
-            amount = int(payment.get("amount", -1))
-        except (TypeError, ValueError):
-            return error("Invalid webhook payment amount")
-        if payment.get("currency") != "INR" or amount != int(order.amount * 100):
-            return error("Webhook payment does not match the order", 409)
-
-        if event in ("payment.captured", "order.paid"):
-            if payment.get("status") != "captured":
-                return error("Payment is not captured", 409)
-            if order.payment_status != "PAID":
-                order.payment_status = "PAID"
-                order.status = "PAID"
-                order.payment_id = payment_id
-                if order.order_status == "PLACED":
-                    order.order_status = "CONFIRMED"
-                product = db.session.get(Product, order.product_id)
-                if order.order_status == "CANCELLED" and product and product.status == "ACTIVE":
-                    product.status = "RESERVED"
-                add_notification(
-                    order.seller_id,
-                    "order",
-                    f"Payment received for order #{order.id}",
-                    product_id=order.product_id,
-                    order_id=order.id
-                )
-                if order.order_status == "CANCELLED":
-                    add_notification(
-                        order.buyer_id,
-                        "payment",
-                        f"Payment for cancelled order #{order.id} was captured. Contact support.",
-                        product_id=order.product_id,
-                        order_id=order.id
-                    )
-        elif payment.get("status") == "failed":
-            if order.payment_status != "PAID":
-                notify_buyer = (
-                    order.payment_status != "FAILED"
-                    or order.payment_id != payment_id
-                )
-                order.payment_status = "FAILED"
-                order.payment_id = payment_id
-                if notify_buyer:
-                    add_notification(
-                        order.buyer_id,
-                        "payment",
-                        f"Payment failed for order #{order.id}. You can retry payment.",
-                        product_id=order.product_id,
-                        order_id=order.id
-                    )
-        else:
-            return error("Webhook event does not match payment status", 409)
-
-        db.session.commit()
-        return jsonify({"message": "Webhook processed"})
+        emit_notification(notification)
+        return jsonify({"order": order.public(), "verified": True})
 
     return app
 
@@ -1970,6 +2161,9 @@ def socket_send_message(data):
 
         decoded = decode_token(token)
         sender_id = int(decoded["sub"])
+        sender = db.session.get(User, sender_id)
+        if not sender or not sender.is_active:
+            return {"error": "Account is inactive"}
 
         product_id = int(data.get("product_id"))
         receiver_id = int(data.get("receiver_id"))
@@ -1977,7 +2171,7 @@ def socket_send_message(data):
 
         product = db.session.get(Product, product_id)
 
-        if not product or product.is_hidden:
+        if not product:
             return {"error": "Product not found"}
 
         if sender_id == receiver_id:
@@ -2003,9 +2197,7 @@ def socket_send_message(data):
         if not message_text or len(message_text) > 2000:
             return {"error": "Message must contain 1–2000 characters"}
 
-        receiver = db.session.get(User, receiver_id)
-        sender = db.session.get(User, sender_id)
-        if not receiver or not receiver.is_active or not sender or not sender.is_active:
+        if not db.session.get(User, receiver_id):
             return {"error": "Receiver not found"}
 
         new_message = Message(
@@ -2016,18 +2208,19 @@ def socket_send_message(data):
         )
 
         db.session.add(new_message)
-        db.session.add(Notification(
+        notification = Notification(
             user_id=receiver_id,
             kind="message",
-            message=f"New message from {sender.name}",
+            message=f"New message about {product.title}",
             product_id=product_id
-        ))
+        )
+        db.session.add(notification)
         db.session.commit()
 
         payload = {
             "id": new_message.id,
             "sender_id": sender_id,
-            "sender_name": sender.name,
+            "sender_name": db.session.get(User, sender_id).name,
             "receiver_id": receiver_id,
             "product_id": product_id,
             "message": message_text,
@@ -2045,7 +2238,22 @@ def socket_send_message(data):
             payload,
             room=f"user:{sender_id}"
         )
-
+        socketio.emit(
+            "new_notification",
+            {
+                "id": notification.id,
+                "kind": notification.kind,
+                "message": notification.message,
+                "product_id": notification.product_id,
+                "order_id": notification.order_id,
+                "is_read": notification.is_read,
+                "created_at": (
+                    notification.created_at.isoformat()
+                    if notification.created_at else None
+                )
+            },
+            room=f"user:{receiver_id}"
+        )
         return {"success": True, "data": payload}
 
     except Exception:
